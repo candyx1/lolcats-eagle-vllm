@@ -1,4 +1,4 @@
-# LoLCATs × EAGLE on vLLM
+# LoLCATs × EAGLE Integration for vLLM
 
 Research code and integration notes for combining **LoLCATs linear attention** with **EAGLE speculative decoding** in vLLM.
 
@@ -247,4 +247,3 @@ This repository contains patches and extension files for:
 - [vllm-project/vllm](https://github.com/vllm-project/vllm)
 
 The respective Apache-2.0 licenses are included as `LICENSE-LoLCATs` and `LICENSE-vLLM`. Upstream copyrights and SPDX headers must be retained.
-
