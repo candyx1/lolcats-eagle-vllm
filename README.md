@@ -89,11 +89,29 @@ This repository intentionally does not copy the entire LoLCATs or vLLM codebases
 │   ├── scripts/
 │   ├── train.sh
 │   └── vllm/...             # newly added model/config files
+├── source_snapshot/
+│   ├── lolcats/              # selected modified LoLCATs files
+│   └── vllm/                 # selected modified vLLM files
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── IMPLEMENTATION.md
+│   ├── DEBUGGING.md
+│   └── EXPERIMENT_PLAN.md
+├── tests/
 ├── LICENSE-LoLCATs
 └── LICENSE-vLLM
 ```
 
 Model checkpoints, Hugging Face caches, W&B runs, profiles and local datasets are excluded.
+
+The patch files remain the authoritative complete diffs against the pinned upstream commits. The source snapshots expose the most important modified files directly on GitHub so that the implementation can be reviewed without reconstructing a patch.
+
+## Technical Documentation
+
+- [Architecture](docs/ARCHITECTURE.md): target/drafter data flow and runtime trust boundary.
+- [Implementation Notes](docs/IMPLEMENTATION.md): LoLCATs-side and vLLM-side changes.
+- [Debugging Record](docs/DEBUGGING.md): shape mismatch, invalid token, CUDA assertion, and acceptance diagnostics.
+- [Experiment Plan](docs/EXPERIMENT_PLAN.md): controlled baselines, metrics, ablations, and claim criteria.
 
 ## Upstream Versions
 
@@ -227,6 +245,14 @@ Report at least:
 - LoLCATs hidden states may not match the assumptions of a standard EAGLE drafter.
 - Results may depend strongly on model size, prompt length, draft length and kernel maturity.
 - Upstream API changes can break the patches.
+
+## Repository Checks
+
+The lightweight repository tests verify required files and ensure that model weights or other large training artifacts are not committed:
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## What This Repository Demonstrates
 
