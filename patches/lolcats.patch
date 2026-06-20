@@ -1,0 +1,2300 @@
+diff --git a/distill_llama.py b/distill_llama.py
+index 0ba90e5..68f6236 100644
+--- a/distill_llama.py
++++ b/distill_llama.py
+@@ -3,30 +3,94 @@ Script to distill pretrained Transformers into linear attention variants
+ """
+ import sys
+ import os
++import subprocess
+ from os.path import join
+ 
+ import argparse
+ import torch
+ from omegaconf import OmegaConf
+ 
+-sys.path.append('./src')
++#sys.path.append('./src')
+ os.environ['TRANSFORMERS_NO_ADVISORY_WARNINGS'] = 'true'
+ os.environ['TOKENIZERS_PARALLELISM'] = 'false'
+ 
+-from utils.setup import (
++from src.utils.setup import (
+     init_wandb, seed_everything, flatten_config, get_run_name_from_args,
+     update_config_from_args, update_model_config_from_args,
+ )
+-from utils.logging import print_config, print_header
+-
+-from dataloaders import load_data
+-from trainer import get_trainer, get_optimizer, get_scheduler
+-from finetune import prepare_finetune_configs, get_finetuner
++from src.utils.logging import print_config, print_header
++
++from src.dataloaders import load_data
++from src.trainer import get_trainer, get_optimizer, get_scheduler
++from src.finetune import prepare_finetune_configs, get_finetuner
++
++from src.model.pretrained import get_pretrained_loader
++from src.model.load_model import load_and_convert_attns, load_and_convert_finetune
++from src.model.convert_model import toggle_attention, remove_base_attention
++from src.model.utils import count_parameters
++
++
++def run_router_sweep_analysis(trainer):
++    """Run post-sweep analysis script if the sweep CSV exists."""
++    results_path = getattr(trainer, "results_path", None)
++    print(f"-> Router sweep analysis trainer.results_path: {results_path}")
++    if results_path is None:
++        print("-> Skipping router sweep analysis: trainer.results_path is None")
++        return
++
++    sweep_csv = results_path.replace(".csv", "_router_sweep.csv")
++    print(f"-> Router sweep analysis expected csv: {sweep_csv}")
++    if not os.path.exists(sweep_csv):
++        print(f"-> Skipping router sweep analysis: missing {sweep_csv}")
++        return
++
++    analysis_script = join(".", "scripts", "analyze_router_sweep.py")
++    if not os.path.exists(analysis_script):
++        print(f"-> Skipping router sweep analysis: missing {analysis_script}")
++        return
++
++    cmd = [
++        sys.executable,
++        analysis_script,
++        "--csv",
++        sweep_csv,
++    ]
++    print("-> Running router sweep analysis:", " ".join(cmd))
++    try:
++        subprocess.run(cmd, check=True)
++    except subprocess.CalledProcessError as exc:
++        print(f"-> Router sweep analysis failed with exit code {exc.returncode}")
++
++
++def run_router_online_analysis(trainer):
++    """Run post-adaptation analysis script if the router replay log exists."""
++    replay_path = getattr(trainer, "router_replay_path", None)
++    print(f"-> Router online analysis replay_path: {replay_path}")
++    if replay_path is None:
++        print("-> Skipping router online analysis: trainer.router_replay_path is None")
++        return
++
++    if not os.path.exists(replay_path):
++        print(f"-> Skipping router online analysis: missing {replay_path}")
++        return
++
++    analysis_script = join(".", "scripts", "analyze_router_online.py")
++    if not os.path.exists(analysis_script):
++        print(f"-> Skipping router online analysis: missing {analysis_script}")
++        return
++
++    cmd = [
++        sys.executable,
++        analysis_script,
++        "--replay",
++        replay_path,
++    ]
++    print("-> Running router online analysis:", " ".join(cmd))
++    try:
++        subprocess.run(cmd, check=True)
++    except subprocess.CalledProcessError as exc:
++        print(f"-> Router online analysis failed with exit code {exc.returncode}")
+ 
+-from model.pretrained import get_pretrained_loader
+-from model.load_model import load_and_convert_attns, load_and_convert_finetune
+-from model.convert_model import toggle_attention, remove_base_attention
+-from model.utils import count_parameters
+ 
+ 
+ def get_args():
+@@ -78,6 +142,24 @@ def get_args():
+     parser.add_argument("--eval_steps", type=int, default=None)
+     parser.add_argument("--max_eval_batches", type=int, default=None)
+ 
++    # Online router adaptation
++    parser.add_argument("--run_router_online_adaptation", action='store_true', default=False)
++    parser.add_argument("--router_adaptation_batches", type=int, default=50)
++    parser.add_argument("--router_checkpoint_path", type=str, default=None)
++    parser.add_argument("--router_save_path", type=str, default=None)
++    parser.add_argument("--router_replay_path", type=str, default=None)
++    parser.add_argument("--router_lr", type=float, default=None)
++    parser.add_argument("--router_hidden_dim", type=int, default=None)
++    parser.add_argument("--router_temperature", type=float, default=None)
++    parser.add_argument("--router_entropy_coef", type=float, default=None)
++    parser.add_argument("--router_lambda_cost", type=float, default=None)
++    parser.add_argument("--router_quality_weight", type=float, default=None)
++    parser.add_argument("--router_cost_weight", type=float, default=None)
++    parser.add_argument("--router_latency_weight", type=float, default=None)
++    parser.add_argument("--router_warmup_steps", type=int, default=None)
++    parser.add_argument("--router_update_in_eval", action='store_true', default=False)
++    parser.add_argument("--router_greedy_after_warmup", action='store_true', default=False)
++
+     # Miscellaneous
+     parser.add_argument("--huggingface_token", type=str, default=None)
+     parser.add_argument("--checkpoint_dir", type=str, default='./checkpoints')
+@@ -87,7 +169,7 @@ def get_args():
+     parser.add_argument("--verbose", action='store_true', default=None)
+     parser.add_argument("--no_cuda", action='store_true', default=None)
+     parser.add_argument("--no_wandb", action='store_true', default=None)
+-    parser.add_argument("--wandb_entity", type=str, default='hazy-research')
++    parser.add_argument("--wandb_entity", type=str, default=None)
+     parser.add_argument("--debug", action='store_true', default=None)
+     parser.add_argument("--no_attention_mask", action='store_true', default=None)
+ 
+@@ -170,6 +252,8 @@ def main():
+         print_header('*** Initial Model ***')
+         print(model)
+ 
++    print("after model.to(cuda):", next(model.parameters()).device)
++
+     # --------
+     # TRAINING
+     # --------
+@@ -193,6 +277,48 @@ def main():
+             dataloaders  = load_data(distill_config.dataset, distill_config.dataloader)
+             train_loader = dataloaders[distill_config.trainer.train_split]
+             eval_loader  = dataloaders[distill_config.trainer.val_split]
++            
++            print(type(train_loader.dataset))
++            print(type(getattr(train_loader.dataset, "dataset", None)))
++            #train_loader.dataset.dataset = train_loader.dataset.dataset.select(range(100))
++            #eval_loader.dataset.dataset = eval_loader.dataset.dataset.select(range(20))
++            from torch.utils.data import DataLoader, Subset
++            # smoke test: 直接裁外层 dataset
++            train_dataset_small = Subset(
++                train_loader.dataset,
++                range(min(25, len(train_loader.dataset)))
++            )
++            eval_dataset_small = Subset(
++                eval_loader.dataset,
++                range(min(25, len(eval_loader.dataset)))
++            )
++
++            train_loader = DataLoader(
++                train_dataset_small,
++    batch_size=train_loader.batch_size,
++    shuffle=False,
++    num_workers=train_loader.num_workers,
++    pin_memory=train_loader.pin_memory,
++    drop_last=train_loader.drop_last,
++    collate_fn=train_loader.collate_fn,
++            )
++
++            eval_loader = DataLoader(
++                eval_dataset_small,
++    batch_size=train_loader.batch_size,
++    shuffle=False,
++    num_workers=train_loader.num_workers,
++    pin_memory=train_loader.pin_memory,
++    drop_last=train_loader.drop_last,
++    collate_fn=train_loader.collate_fn,
++            )
++
++
++            print("after subset:")
++            print("len(train_loader.dataset) =", len(train_loader.dataset))
++            print("len(train_loader) =", len(train_loader))
++            print("len(eval_loader.dataset) =", len(eval_loader.dataset))
++            print("len(eval_loader) =", len(eval_loader))
+                     
+ 
+             if args.verbose:
+@@ -274,6 +400,7 @@ def main():
+             checkpoint_path = args.load_distill_checkpoint
+         
+         # If we distill with LoRA
++
+         merge_loras=('peft_config' in model_config['attention'] or
+                      'peft' in model_config['attention'])
+         model, distill_peft_config = load_and_convert_attns(model, model_config, 
+@@ -293,6 +420,8 @@ def main():
+         wandb.config.update(_flattened)
+ 
+     # 2. Finetune model further (if desired)
++
++    
+     if (args.finetune_config is not None or
+         (args.load_finetune_checkpoint is not None and args.resume_finetune)):
+         if not args.no_init_eval:
+@@ -322,6 +451,42 @@ def main():
+                         print(f'├── {n} ({p.dtype})')
+                 
+             finetune_trainer = get_finetuner(model, finetune_config, args.device, args, wandb)
++
++            from torch.utils.data import DataLoader, Subset
++
++            finetune_trainer.train_loader = DataLoader(
++                Subset(finetune_trainer.train_loader.dataset, range(min(100, len(finetune_trainer.train_loader.dataset)))),
++                batch_size=finetune_trainer.train_loader.batch_size,
++                shuffle=False,
++                num_workers=0,
++                pin_memory=False,
++                drop_last=False,
++                collate_fn=finetune_trainer.train_loader.collate_fn,
++            )
++
++            finetune_trainer.eval_loader = DataLoader(
++                Subset(finetune_trainer.eval_loader.dataset, range(min(10, len(finetune_trainer.eval_loader.dataset)))),
++                batch_size=finetune_trainer.eval_loader.batch_size,
++                shuffle=False,
++                num_workers=0,
++                pin_memory=False,
++                drop_last=False,
++                collate_fn=finetune_trainer.eval_loader.collate_fn,
++            )
++
++            print("finetune subset:")
++            print("len(finetune_trainer.train_loader) =", len(finetune_trainer.train_loader))
++            print("len(finetune_trainer.eval_loader) =", len(finetune_trainer.eval_loader))
++
++
++
++
++
++
++
++
++
++
+             if args.verbose:
+                 print_header('Finetune config')
+                 print_config(finetune_config)
+@@ -361,6 +526,18 @@ def main():
+             if arg != 'name':
+                 setattr(args, arg, argv)
+         finetune_trainer = get_evaluator(model, eval_config, args, args.device, wandb)
++        if args.run_router_online_adaptation:
++            print_header('*** Online Router Adaptation ***')
++            adaptation_summary = finetune_trainer.adapt_router_online(
++                model,
++                max_batches=args.router_adaptation_batches,
++                save_router=True,
++            )
++            print(adaptation_summary)
++            run_router_online_analysis(finetune_trainer)
++        results = finetune_trainer.sweep_router_actions(model, max_batches=20)
++        print(results)
++        run_router_sweep_analysis(finetune_trainer)
+ 
+     # Final eval
+     if 'save10' not in args.distill_config and 'save10' not in args.finetune_config:
+diff --git a/src/model/linear_attention/linear_attention.py b/src/model/linear_attention/linear_attention.py
+index 727e15a..f32dddb 100644
+--- a/src/model/linear_attention/linear_attention.py
++++ b/src/model/linear_attention/linear_attention.py
+@@ -1,6 +1,7 @@
+ """
+ Linear attention classes
+ """
++from .flashattn import chunked_exact_attention
+ from typing import List, Tuple, Optional
+ import copy
+ import torch
+@@ -58,7 +59,7 @@ def linear_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+         y = y / (torch.einsum("bhld,bhld->bhl", q, k) + eps)[..., None]
+     return y, None, None
+ 
+-
++'''
+ def softmax_attention(q: torch.Tensor, k: torch.Tensor, v: Optional[torch.Tensor] = None, 
+                       causal: bool = True, fp32_attention: bool = True,
+                       ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
+@@ -79,7 +80,65 @@ def softmax_attention(q: torch.Tensor, k: torch.Tensor, v: Optional[torch.Tensor
+     if v is not None:
+         y = torch.einsum('bhmn,bhnd->bhmd', a, v)
+     return y, a, None
+-
++'''
++
++def softmax_attention(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: Optional[torch.Tensor] = None,
++    causal: bool = True,
++    fp32_attention: bool = True,
++    use_chunked_teacher: bool = True,
++    q_block_size: int = 128,
++    k_block_size: int = 256,
++):
++    """
++    Standard softmax attention.
++    返回:
++      y: [B,H,Q,D] or None
++      a: [B,H,Q,K] or None
++      aux: None
++    """
++    if v is None:
++        # 这里保持原逻辑，若没有 v 就仍然走显式矩阵
++        a = torch.einsum('bhmd,bhnd->bhmn', q, k) * (k.shape[-1] ** -0.5)
++        if causal:
++            m, n = a.shape[-2:]
++            causal_mask = torch.ones((m, n), device=a.device, dtype=torch.bool).triu(n - m + 1)
++            a = a.masked_fill(causal_mask, -torch.finfo(a.dtype).max)
++        if fp32_attention:
++            a = torch.softmax(a, dim=-1, dtype=torch.float32).to(q.dtype)
++        else:
++            a = torch.softmax(a, dim=-1)
++        return None, a, None
++
++    if use_chunked_teacher:
++        y = chunked_exact_attention(
++            q=q,
++            k=k,
++            v=v,
++            attn_mask=None,
++            dropout_p=0.0,
++            is_causal=causal,
++            softmax_scale=None,
++            q_block_size=q_block_size,
++            k_block_size=k_block_size,
++        )
++        return y, None, None
++
++    # fallback: 原始显式 attention
++    a = torch.einsum('bhmd,bhnd->bhmn', q, k) * (k.shape[-1] ** -0.5)
++    if causal:
++        m, n = a.shape[-2:]
++        causal_mask = torch.ones((m, n), device=a.device, dtype=torch.bool).triu(n - m + 1)
++        a = a.masked_fill(causal_mask, -torch.finfo(a.dtype).max)
++    if fp32_attention:
++        a = torch.softmax(a, dim=-1, dtype=torch.float32).to(q.dtype)
++    else:
++        a = torch.softmax(a, dim=-1)
++    y = torch.einsum('bhmn,bhnd->bhmd', a, v)
++    print(">>> using chunked teacher attention")
++    return y, a, None
+ 
+ def quadratic_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor = None,
+                         causal: bool = True, fp32_attention: bool = False, eps: float = 1e-12,
+diff --git a/src/model/linear_attention/linear_window_attention_sw.py b/src/model/linear_attention/linear_window_attention_sw.py
+index 1a9a771..f6cdba0 100644
+--- a/src/model/linear_attention/linear_window_attention_sw.py
++++ b/src/model/linear_attention/linear_window_attention_sw.py
+@@ -84,6 +84,7 @@ def hybrid_attention_quadratic(q: torch.Tensor, k: torch.Tensor,
+ # ---------------------
+ # Attention layer class
+ # ---------------------
++'''
+ class LolcatsSlidingWindowAttention(LolcatsLinearAttention):
+     """
+     Lolcats attention combining sliding window and linear attention
+@@ -214,6 +215,279 @@ class LolcatsSlidingWindowAttention(LolcatsLinearAttention):
+             y_true = y_true.transpose(1, 2).contiguous().view(b, l, self.hidden_size)
+             y_true = self.o_proj(y_true)
+         return y_true, attn_weights, past_key_value
++'''
++
++
++class LolcatsSlidingWindowAttention(LolcatsLinearAttention):
++    """
++    Lolcats attention combining sliding window and linear attention
++    with runtime hybrid cfg support.
++    """
++    def __init__(self, 
++                 window_size: int = 64, 
++                 decode_window_size: int = None,
++                 affine_attention_factors: bool = False,
++                 init_window_factor: float = 0,
++                 train_window_factor: bool = True,
++                 state_grad_enabled: bool = False,
++                 **kwargs):
++        self.window_size = window_size
++        self.decode_window_size = (
++            decode_window_size if decode_window_size is not None else window_size
++        )
++        self.window_kwargs = {'dimension': 2, 'size': window_size, 'step': 1}
++        super().__init__(**kwargs)
++        self.attention_type = kwargs['attention_type']
++        self.quadratic_attention = hybrid_attention_quadratic
++        self.attention_type = kwargs['attention_type']
++        self.affine_attention_factors = affine_attention_factors
++
++        device, dtype = self.q_proj.weight.device, self.q_proj.weight.dtype
++        if train_window_factor:
++            self.window_factors = nn.Parameter(
++                init_window_factor * torch.ones(
++                    1, self.num_heads, 1, 1, device=device, dtype=dtype
++                )
++            )
++        else:
++            self.register_buffer(
++                "window_factors",
++                init_window_factor * torch.ones(
++                    1, self.num_heads, 1, 1, device=device, dtype=dtype
++                )
++            )
++
++        self.base_inference = False
++        self.state_grad_enabled = state_grad_enabled
++
++        # 仅用于 debug / 日志
++        self._last_runtime_cfg = None
++
++    def _resolve_runtime_cfg(self, hidden_states: torch.Tensor) -> dict:
++        """
++        从 runtime cfg 解析本层实际要用的窗口和混合参数。
++        """
++        runtime_cfg = getattr(self, "_runtime_hybrid_cfg", None)
++
++        layer_idx = getattr(self, "layer_idx", 0)
++        num_layers = 1
++
++        runtime_window_size = int(self.window_size)
++        runtime_decode_window_size = int(self.decode_window_size)
++        runtime_mix_alpha = None
++        runtime_mode = "balanced"
++        runtime_preserve_softmax_layers = 0
++        action_name = "default"
++
++        if runtime_cfg is not None:
++            runtime_window_size = int(runtime_cfg.get("window_size", self.window_size))
++            runtime_decode_window_size = int(
++                runtime_cfg.get("decode_window_size", runtime_window_size)
++            )
++            runtime_mix_alpha = runtime_cfg.get("mix_alpha", None)
++            runtime_mode = runtime_cfg.get("mode", "balanced")
++            runtime_preserve_softmax_layers = int(
++                runtime_cfg.get("preserve_softmax_layers", 0)
++            )
++            layer_idx = int(runtime_cfg.get("layer_idx", layer_idx))
++            num_layers = int(runtime_cfg.get("num_layers", num_layers))
++            action_name = runtime_cfg.get("action_name", "unknown")
++
++        runtime_window_size = max(1, runtime_window_size)
++        runtime_decode_window_size = max(1, runtime_decode_window_size)
++
++        # 顶层保留 softmax：最后若干层强制更偏窗口 softmax
++        if runtime_preserve_softmax_layers > 0:
++            if layer_idx >= num_layers - runtime_preserve_softmax_layers:
++                runtime_mix_alpha = 1.0
++
++        # 轻量 mode 修正
++        '''if runtime_mode == "cheap":
++            runtime_window_size = min(runtime_window_size, 64)
++            runtime_decode_window_size = min(runtime_decode_window_size, 64)
++            if runtime_mix_alpha is not None:
++                runtime_mix_alpha = min(float(runtime_mix_alpha), 0.35)'''
++        if runtime_mode == "latency":
++            runtime_window_size = min(runtime_window_size, 32)
++            runtime_decode_window_size = min(runtime_decode_window_size, 32)
++            if runtime_mix_alpha is not None:
++                runtime_mix_alpha = min(float(runtime_mix_alpha), 0.20)
++        elif runtime_mode == "accurate":
++            runtime_window_size = max(runtime_window_size, self.window_size)
++            runtime_decode_window_size = max(runtime_decode_window_size, self.decode_window_size)
++            if runtime_mix_alpha is not None:
++                runtime_mix_alpha = max(float(runtime_mix_alpha), 0.80)
++        elif runtime_mode == "retrieval":
++            runtime_window_size = max(runtime_window_size, 128)
++            runtime_decode_window_size = max(runtime_decode_window_size, 128)
++            if runtime_mix_alpha is not None:
++                runtime_mix_alpha = max(float(runtime_mix_alpha), 0.60)
++
++        if runtime_mix_alpha is not None:
++            runtime_mix_alpha = float(max(0.0, min(1.0, runtime_mix_alpha)))
++
++        # decode 时通常 q_len == 1
++        effective_window_size = runtime_decode_window_size if hidden_states.shape[1] == 1 else runtime_window_size
++        effective_window_size = max(1, effective_window_size)
++
++        resolved = {
++            "window_size": runtime_window_size,
++            "decode_window_size": runtime_decode_window_size,
++            "effective_window_size": effective_window_size,
++            "mix_alpha": runtime_mix_alpha,
++            "mode": runtime_mode,
++            "preserve_softmax_layers": runtime_preserve_softmax_layers,
++            "layer_idx": layer_idx,
++            "num_layers": num_layers,
++            "action_name": action_name,
++        }
++        self._last_runtime_cfg = resolved
++        return resolved
++
++    def _resolve_attention_factors(
++        self,
++        q: torch.Tensor,
++        runtime_mix_alpha: Optional[float],
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """
++        把 runtime mix_alpha 映射到 window_factors / linear_factors。
++        - 若 runtime_mix_alpha is None，则使用原本可学习的 self.window_factors
++        - 若给定 runtime_mix_alpha，则用它覆盖窗口 softmax 权重
++        """
++        base_window_factors = torch.sigmoid(self.window_factors).to(dtype=q.dtype, device=q.device)
++
++        if runtime_mix_alpha is None:
++            window_factors = base_window_factors
++        else:
++            window_factors = torch.full_like(base_window_factors, float(runtime_mix_alpha))
++
++        if self.affine_attention_factors:
++            linear_factors = 1.0 - window_factors
++        else:
++            linear_factors = torch.ones_like(window_factors)
++
++        return window_factors, linear_factors
++
++    def forward(self,
++                hidden_states: torch.Tensor,
++                attention_mask: Optional[torch.Tensor] = None,
++                position_ids: Optional[torch.LongTensor] = None,
++                past_key_value: Optional[Cache] = None,
++                output_attentions: bool = False,
++                use_cache: bool = False,
++                **kwargs,
++               ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
++        """
++        Forward pass with runtime hybrid cfg support.
++        """
++        b, l, _ = hidden_states.size()
++
++        # -------- 1. 解析 runtime cfg --------
++        runtime = self._resolve_runtime_cfg(hidden_states)
++        effective_window_size = runtime["effective_window_size"]
++        runtime_mix_alpha = runtime["mix_alpha"]
++
++        # 如果别的地方依赖 self.window_kwargs，可同步更新
++        self.window_kwargs = {'dimension': 2, 'size': effective_window_size, 'step': 1}
++
++        # -------- 2. QKV / feature map --------
++        q, k, v, kv_seq_len = self.process_qkv(
++            hidden_states, attention_mask, position_ids, past_key_value
++        )
++        f_q, f_k = self.feature_map_q(q), self.feature_map_k(k)
++
++        # -------- 3. runtime 决定 window-vs-linear 权重 --------
++        window_factors, linear_factors = self._resolve_attention_factors(q, runtime_mix_alpha)
++
++        if self.train_attention:
++            # 1) ground-truth full softmax (teacher)
++            with torch.no_grad():
++                _y_true, a_true = softmax_attention(q, k, v)[:2]
++                y_true = _y_true.transpose(1, 2).contiguous().view(b, l, self.hidden_size)
++                y_true = self.o_proj(y_true)
++
++            # 2) predicted hybrid
++            y_pred, a_pred = self.quadratic_attention(
++                q, k, f_q, f_k, v,
++                window_factors, linear_factors,
++                window_size=effective_window_size
++            )
++            attn_weights = ((a_pred, a_true), (y_pred, _y_true))
++
++        else:
++            attn_weights = None
++
++            if past_key_value is None:
++                # 常规训练 / 不用 cache
++                y_true, a_pred = self.quadratic_attention(
++                    q, k, f_q, f_k, v,
++                    window_factors, linear_factors,
++                    window_size=effective_window_size
++                )
++                attn_weights = a_pred
++
++            else:
++                # decode / stateful training
++                past_key_value.window_size = effective_window_size
++
++                if f_q.shape[2] == 1 and kv_seq_len > 1 and not self.training:
++                    # -------- decode --------
++                    assert use_cache is True
++                    _kv = past_key_value.update_for_decoding(
++                        k, v, self.layer_idx,
++                        self.feature_map_k,
++                        dtype=q.dtype
++                    )
++                    k_cache, v_cache, f_kv_state, f_k_state = _kv
++
++                    # sliding-window softmax terms
++                    a_sm = torch.einsum(
++                        'bhmd,bhnd->bhmn', q.float(), k_cache.float()
++                    ) * (k.shape[-1] ** -0.5)
++                    a_sm_max = torch.amax(a_sm, dim=-1, keepdim=True)
++                    a_sm = window_factors * torch.exp(a_sm - a_sm_max)
++                    sum_sm = a_sm.sum(dim=-1, keepdim=True)
++
++                    # linear terms
++                    y_true = (
++                        torch.einsum('bhmn,bhnd->bhmd', a_sm, v_cache.float())
++                        + linear_factors * torch.einsum(
++                            'bhlf,bhfd->bhld', f_q.float(), f_kv_state.float()
++                        )
++                    )
++                    sum_ln = linear_factors * torch.einsum(
++                        'bhlf,bhnf->bhl', f_q.float(), f_k_state.float()
++                    )[..., None]
++
++                    y_true = (y_true / (sum_sm + sum_ln)).to(q.dtype)
++
++                else:
++                    # -------- stateful training --------
++                    try:
++                        kv_state = past_key_value.kv_states[self.layer_idx]
++                        k_state = past_key_value.k_states[self.layer_idx]
++                    except IndexError:
++                        kv_state, k_state = None, None
++
++                    y_true, _ = self.quadratic_attention(
++                        q, k, f_q, f_k, v,
++                        window_factors, linear_factors,
++                        window_size=effective_window_size,
++                        kv_state=kv_state,
++                        k_state=k_state
++                    )
++
++                    past_key_value.update(
++                        k, v, self.layer_idx,
++                        fmap_key_states=f_k,
++                        accumulate_in_fp32=True
++                    )
++
++            # heads -> hidden
++            y_true = y_true.transpose(1, 2).contiguous().view(b, l, self.hidden_size)
++            y_true = self.o_proj(y_true)
++
++        return y_true, attn_weights, past_key_value
+ 
+ 
+ class LinearAttentionSlidingWindowCache(LinearAttentionState):
+diff --git a/src/model/linear_attention/linear_window_attention_tk_gen.py b/src/model/linear_attention/linear_window_attention_tk_gen.py
+index ffc2abf..e8fcabd 100644
+--- a/src/model/linear_attention/linear_window_attention_tk_gen.py
++++ b/src/model/linear_attention/linear_window_attention_tk_gen.py
+@@ -23,7 +23,7 @@ class LolcatsWindowAttentionTKGen(LolcatsTKWindowLongAttention):
+         self.decode_window_size = 64
+         
+         b, h, l, d = 1, 32, 8192, 128
+-        self.y_true   = torch.zeros(b, h, l, d, dtype=torch.bfloat16, device='cuda')
++        self.y_true   = torch.zeros(b, h, l, d, dtype=torch.float32, device='cuda')
+         self.kv_state = torch.zeros(b, h, d, d, dtype=torch.float32, device='cuda')
+         self.k_state  = torch.zeros(b, h, d, dtype=torch.float32, device='cuda')
+     
+@@ -76,7 +76,7 @@ class LolcatsWindowAttentionTKGen(LolcatsTKWindowLongAttention):
+             b, h, l, d = q.shape
+             device = q.device
+             # tk.hedgehog arguments
+-            # y_true   = torch.zeros(b, h, l, d, dtype=torch.bfloat16, device=device)
++            # y_true   = torch.zeros(b, h, l, d, dtype=torch.float32, device=device)
+             # kv_state = torch.zeros(b, h, d, d, dtype=torch.float32, device=device)
+             # k_state  = torch.zeros(b, h, d, dtype=torch.float32, device=device)
+             betas    = F.sigmoid(self.window_factors[0, :, 0, 0].to(dtype=torch.float32))
+diff --git a/src/model/modeling_llama.py b/src/model/modeling_llama.py
+index 03c4789..56a1a24 100644
+--- a/src/model/modeling_llama.py
++++ b/src/model/modeling_llama.py
+@@ -52,6 +52,10 @@ class LolcatsLlamaModel(LlamaModel):
+         super().__init__(*args, **kwargs)
+         self.layerwise_cpu = False
+ 
++    def get_runtime_hybrid_cfg(self):
++            #print("working-----------------")
++            return getattr(self,"_runtime_hybrid_cfg",None)
++
+     @add_start_docstrings_to_model_forward(LLAMA_INPUTS_DOCSTRING)
+     def forward(
+         self,
+@@ -109,15 +113,20 @@ class LolcatsLlamaModel(LlamaModel):
+             attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions
+         )
+         hidden_states = inputs_embeds
++        #print("checking------------------")
++        #print(hidden_states.device)
++        #print(position_ids.device)
++        position_embeddings = self.rotary_emb( hidden_states,  position_ids.to(hidden_states.device)   )
+ 
+         # create position embeddings to be shared across the decoder layers
+-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
++        # --- device align for model parallel / device_map=auto ---
++
+ 
+         # decoder layers
+         all_hidden_states = () if output_hidden_states else None
+         all_self_attns = () if output_attentions else None
+         next_decoder_cache = None
+-
++        '''
+         for decoder_layer in self.layers:
+             if output_hidden_states:
+                 all_hidden_states += (hidden_states,)
+@@ -148,6 +157,55 @@ class LolcatsLlamaModel(LlamaModel):
+ 
+             hidden_states = layer_outputs[0]
+ 
++            if use_cache:
++                next_decoder_cache = layer_outputs[2 if output_attentions else 1]
++
++            if output_attentions:
++                all_self_attns += (layer_outputs[1],)'''
++        
++    
++        
++        runtime_cfg = self.get_runtime_hybrid_cfg()
++        for layer_idx, decoder_layer in enumerate(self.layers):
++            if output_hidden_states:
++                all_hidden_states += (hidden_states,)
++
++            # ---------- 把 runtime hybrid cfg 注入到当前层的 self_attn ----------
++            if hasattr(decoder_layer, "self_attn"):
++                if runtime_cfg is None:
++                    setattr(decoder_layer.self_attn, "_runtime_hybrid_cfg", None)
++                else:
++                    layer_runtime_cfg = dict(runtime_cfg)
++                    layer_runtime_cfg["layer_idx"] = layer_idx
++                    layer_runtime_cfg["num_layers"] = len(self.layers)
++                    setattr(decoder_layer.self_attn, "_runtime_hybrid_cfg", layer_runtime_cfg)
++
++            if self.gradient_checkpointing and self.training:
++                layer_outputs = self._gradient_checkpointing_func(
++                    decoder_layer.__call__,
++                    hidden_states,
++                    causal_mask,
++                    position_ids,
++                    past_key_values,
++                    output_attentions,
++                    use_cache,
++                    cache_position,
++                    position_embeddings,
++                )
++            else:
++                layer_outputs = decoder_layer(
++                    hidden_states,
++                    attention_mask=causal_mask,
++                    position_ids=position_ids,
++                    past_key_value=past_key_values,
++                    output_attentions=output_attentions,
++                    use_cache=use_cache,
++                    cache_position=cache_position,
++                    position_embeddings=position_embeddings,
++                )
++
++            hidden_states = layer_outputs[0]
++
+             if use_cache:
+                 next_decoder_cache = layer_outputs[2 if output_attentions else 1]
+ 
+@@ -172,6 +230,8 @@ class LolcatsLlamaModel(LlamaModel):
+             hidden_states=all_hidden_states,
+             attentions=all_self_attns,
+         )
++    
++    
+ 
+ 
+ class LolcatsLlamaForCausalLM(LlamaForCausalLM):
+@@ -229,26 +289,39 @@ class LooooolcatsLlamaForCausalLM(LolcatsLlamaForCausalLM):
+         return super().forward(*args, **kwargs)
+ 
+     def forward(
+-        self,
+-        input_ids: torch.LongTensor = None,
+-        attention_mask: Optional[torch.Tensor] = None,
+-        position_ids: Optional[torch.LongTensor] = None,
+-        past_key_values: Optional[List[torch.FloatTensor]] = None,
+-        inputs_embeds: Optional[torch.FloatTensor] = None,
+-        labels: Optional[torch.LongTensor] = None,
+-        use_cache: Optional[bool] = None,
+-        output_attentions: Optional[bool] = None,
+-        output_hidden_states: Optional[bool] = None,
+-        return_dict: Optional[bool] = None,
+-        cache_position: Optional[torch.LongTensor] = None,  # Ignored for now, new Transformers >4.36
+-    ) -> Union[Tuple, CausalLMOutputWithPast]:
+-        """
+-        Forward pass where we chunk inputs 
+-        """
++    self,
++    input_ids=None,
++    attention_mask=None,
++    position_ids=None,
++    past_key_values=None,
++    inputs_embeds=None,
++    labels=None,
++    use_cache=None,
++    output_attentions=None,
++    output_hidden_states=None,
++    return_dict=None,
++    cache_position=None,
++):
++        # teacher-forcing 训练/评估：走标准全序列路径
++        if labels is not None or use_cache is False:
++            return super().forward(
++                input_ids=input_ids,
++                attention_mask=attention_mask,
++                position_ids=position_ids,
++                past_key_values=past_key_values,
++                inputs_embeds=inputs_embeds,
++                labels=labels,
++                use_cache=False if use_cache is False else use_cache,
++                output_attentions=output_attentions,
++                output_hidden_states=output_hidden_states,
++                return_dict=return_dict,
++            )
++
+         self.generating = False
++
+         if use_cache is not True:
+             use_cache = True
+-        
++
+         if attention_mask is not None and use_cache:
+             warnings.warn(
+                 "Sorry padding currently not supported. Setting attention_mask to None (will still be causal)."
+@@ -256,48 +329,47 @@ class LooooolcatsLlamaForCausalLM(LolcatsLlamaForCausalLM):
+             attention_mask = None
+ 
+         if past_key_values is None:
+-            # Determine and setup our KV cache or state
+             attention_type = getattr(self.model.layers[0].self_attn, 'attention_type', None)
+             past_key_values = get_attention_cache(attention_type)
+ 
+-        if input_ids.shape[-1] == 1:  # Heuristic to detect generating
+-            return super().forward(input_ids, attention_mask, position_ids, 
+-                                   past_key_values, inputs_embeds, labels,
+-                                   use_cache, output_attentions, output_hidden_states,
+-                                   return_dict)
+-        else:
+-            assert self.training is False  # To train this way, use training loop to chunk
+-            if self.generating:  # Heuristic to detect new sample
+-                self.generating = False
+-                # Determine and setup our KV cache or state
+-                attention_type = getattr(self.model.layers[0].self_attn, 'attention_type', None)
+-                past_key_values = get_attention_cache(attention_type)
+-
+-            # Split inputs into chunks, and do linear attention over each (passing the states)
+-            input_ids = torch.split(input_ids, self.state_chunk_len, dim=-1)
+-            if position_ids is not None:
+-                position_ids = torch.split(position_ids, self.state_chunk_len, dim=-1)
+-
+-            all_logits = []  # save these
+-            for _idx, _input_ids in enumerate(input_ids):
+-                if self.training:
+-                    print(f'Model processing _input_ids.shape:', _input_ids.shape)
+-                outputs = super().forward(_input_ids, None, 
+-                                          position_ids[_idx] if position_ids is not None else None, 
+-                                          past_key_values, inputs_embeds, 
+-                                          labels=None,
+-                                          use_cache=True, 
+-                                          output_attentions=False, 
+-                                          output_hidden_states=False,
+-                                          return_dict=True,)
+-                past_key_values = outputs.past_key_values
+-                all_logits.append(outputs.logits)
+-
+-                if _idx == len(input_ids) - 1:
+-                    self.generating = True  # time to generate; if no generation will reset
+-                    
+-            return CausalLMOutputWithPast(
+-                # loss=loss,
+-                logits=torch.cat(all_logits, dim=-2),  # b, l, d
++        if input_ids.shape[-1] == 1:
++            return super().forward(
++                input_ids=input_ids,
++                attention_mask=attention_mask,
++                position_ids=position_ids,
+                 past_key_values=past_key_values,
++                inputs_embeds=inputs_embeds,
++                labels=None,
++                use_cache=True,
++                output_attentions=output_attentions,
++                output_hidden_states=output_hidden_states,
++                return_dict=return_dict,
+             )
++
++        assert self.training is False
++
++        input_ids = torch.split(input_ids, self.state_chunk_len, dim=-1)
++        if position_ids is not None:
++            position_ids = torch.split(position_ids, self.state_chunk_len, dim=-1)
++
++        all_logits = []
++        for _idx, _input_ids in enumerate(input_ids):
++            outputs = super().forward(
++                _input_ids,
++                None,
++                position_ids[_idx] if position_ids is not None else None,
++                past_key_values,
++                inputs_embeds,
++                labels=None,
++                use_cache=True,
++                output_attentions=False,
++                output_hidden_states=False,
++                return_dict=True,
++            )
++            past_key_values = outputs.past_key_values
++            all_logits.append(outputs.logits)
++
++        return CausalLMOutputWithPast(
++            logits=torch.cat(all_logits, dim=-2),
++            past_key_values=past_key_values,
++        )
+\ No newline at end of file
+diff --git a/src/model/modeling_llama_sharded.py b/src/model/modeling_llama_sharded.py
+index 45fe04f..c7dcf82 100644
+--- a/src/model/modeling_llama_sharded.py
++++ b/src/model/modeling_llama_sharded.py
+@@ -106,6 +106,7 @@ class ShardedLolcatsLlamaModel(LlamaModel):
+             )
+         
+         if position_ids is None:
++            print("----------this is the bug ")
+             position_ids = cache_position.unsqueeze(0)
+ 
+         causal_mask = self._update_causal_mask(
+diff --git a/src/model/modeling_mistral.py b/src/model/modeling_mistral.py
+index 3b5fd02..42dde8a 100644
+--- a/src/model/modeling_mistral.py
++++ b/src/model/modeling_mistral.py
+@@ -77,85 +77,99 @@ class LooooolcatsMistralForCausalLM(LolcatsMistralForCausalLM):
+         return super().forward(*args, **kwargs)
+ 
+     def forward(
+-        self,
+-        input_ids: torch.LongTensor = None,
+-        attention_mask: Optional[torch.Tensor] = None,
+-        position_ids: Optional[torch.LongTensor] = None,
+-        past_key_values: Optional[List[torch.FloatTensor]] = None,
+-        inputs_embeds: Optional[torch.FloatTensor] = None,
+-        labels: Optional[torch.LongTensor] = None,
+-        use_cache: Optional[bool] = None,
+-        output_attentions: Optional[bool] = None,
+-        output_hidden_states: Optional[bool] = None,
+-        return_dict: Optional[bool] = None,
+-        cache_position: Optional[torch.LongTensor] = None,  # Ignored for now, new Transformers >4.36
+-    ) -> Union[Tuple, CausalLMOutputWithPast]:
+-        """
+-        Forward pass where we chunk inputs 
+-        """
++    self,
++    input_ids: torch.LongTensor = None,
++    attention_mask: Optional[torch.Tensor] = None,
++    position_ids: Optional[torch.LongTensor] = None,
++    past_key_values: Optional[List[torch.FloatTensor]] = None,
++    inputs_embeds: Optional[torch.FloatTensor] = None,
++    labels: Optional[torch.LongTensor] = None,
++    use_cache: Optional[bool] = None,
++    output_attentions: Optional[bool] = None,
++    output_hidden_states: Optional[bool] = None,
++    return_dict: Optional[bool] = None,
++    cache_position: Optional[torch.LongTensor] = None,
++) -> Union[Tuple, CausalLMOutputWithPast]:
++
++        # ===== 关键：算 loss / teacher-forcing 时，强制走标准全序列前向 =====
++        if use_cache is False:
++            return super().forward(
++                input_ids=input_ids,
++                attention_mask=attention_mask,
++                position_ids=position_ids,
++                past_key_values=past_key_values,
++                inputs_embeds=inputs_embeds,
++                labels=labels,
++                use_cache=False,
++                output_attentions=output_attentions,
++                output_hidden_states=output_hidden_states,
++                return_dict=return_dict,
++                cache_position=cache_position,
++            )
++
+         self.generating = False
+         if use_cache is not True:
+             use_cache = True
+-        
++
+         if attention_mask is not None and use_cache:
+             warnings.warn(
+-                f"Sorry padding currently not supported. Setting attention_mask to None (will still be causal)."
++                "Sorry padding currently not supported. Setting attention_mask to None (will still be causal)."
+             )
+             attention_mask = None
+ 
+         if past_key_values is None:
+-            # Determine and setup our KV cache or state
+             attention_type = getattr(self.model.layers[0].self_attn, 'attention_type', None)
+             past_key_values = get_attention_cache(attention_type)
+-            # past_key_values = LinearAttentionState()
+ 
+-        if input_ids.shape[-1] == 1 and not self.training:  # Heuristic to detect generating
+-            return super().forward(input_ids, attention_mask, position_ids, 
+-                                   past_key_values, inputs_embeds, labels,
+-                                   use_cache, output_attentions, output_hidden_states,
+-                                   return_dict)
++        if input_ids.shape[-1] == 1 and not self.training:
++            return super().forward(
++                input_ids=input_ids,
++                attention_mask=attention_mask,
++                position_ids=position_ids,
++                past_key_values=past_key_values,
++                inputs_embeds=inputs_embeds,
++                labels=labels,
++                use_cache=use_cache,
++                output_attentions=output_attentions,
++                output_hidden_states=output_hidden_states,
++                return_dict=return_dict,
++                cache_position=cache_position,
++            )
+         else:
+-            if self.generating:  # Heuristic to detect new sample
++            if self.generating:
+                 self.generating = False
+-                # Determine and setup our KV cache or state
+                 attention_type = getattr(self.model.layers[0].self_attn, 'attention_type', None)
+                 past_key_values = get_attention_cache(attention_type)
+                 print(f'-> attention_type:', attention_type)
+ 
+-            # Make it so we keep track of gradients in kv_state computation
+             for idx in range(len(self.model.layers)):
+                 self.model.layers[idx].self_attn.state_grad_enabled = self.training
+ 
+-            # Split inputs into chunks, and do linear attention over each (passing the states)
+             input_ids = torch.split(input_ids, self.state_chunk_len, dim=-1)
+             if position_ids is not None:
+                 position_ids = torch.split(position_ids, self.state_chunk_len, dim=-1)
+ 
+-            all_logits = []  # save these
++            all_logits = []
+             for _idx, _input_ids in enumerate(input_ids):
+-                outputs = super().forward(_input_ids, None, 
+-                                          position_ids[_idx] if position_ids is not None else None, 
+-                                          past_key_values, inputs_embeds, 
+-                                          labels=None,
+-                                          use_cache=True, 
+-                                          output_attentions=False, 
+-                                          output_hidden_states=False,
+-                                          return_dict=True,)
++                outputs = super().forward(
++                    input_ids=_input_ids,
++                    attention_mask=None,
++                    position_ids=position_ids[_idx] if position_ids is not None else None,
++                    past_key_values=past_key_values,
++                    inputs_embeds=inputs_embeds,
++                    labels=None,
++                    use_cache=True,
++                    output_attentions=False,
++                    output_hidden_states=False,
++                    return_dict=True,
++                )
+                 past_key_values = outputs.past_key_values
+                 all_logits.append(outputs.logits)
+ 
+-                # Comment in / adjust to do gradient accumulation over chunks
+-                # if self.training:
+-                #     loss = outputs.loss
+-                #     loss.backward()  # accumulate gradients over chunks
+-                # else:
+-                #     del outputs.loss
+-
+                 if _idx == len(input_ids) - 1:
+-                    self.generating = True  # time to generate; if no generation will reset
+-                    
++                    self.generating = True
++
+             return CausalLMOutputWithPast(
+-                # loss=loss,
+-                logits=torch.cat(all_logits, dim=-2),  # b, l, d
++                logits=torch.cat(all_logits, dim=-2),
+                 past_key_values=past_key_values,
+             )
+\ No newline at end of file
+diff --git a/src/model/peft.py b/src/model/peft.py
+index 7022b46..8f0a059 100644
+--- a/src/model/peft.py
++++ b/src/model/peft.py
+@@ -11,7 +11,7 @@ from torch.nn import Module
+ # Modified from https://github.com/facebookresearch/llama-recipes/blob/main/examples/quickstart.ipynb
+ def create_peft_config(model: Module, 
+                        peft_config: dict, 
+-                       target_dtype: str = 'bfloat16',
++                       target_dtype: str = 'float32',
+                        preserve_requires_grad: bool = False,
+                        use_gradient_checkpointing: bool = None,
+                        add_self_attn_prefix: bool = True):
+diff --git a/src/model/pretrained.py b/src/model/pretrained.py
+index dc0ebe3..e8cc606 100644
+--- a/src/model/pretrained.py
++++ b/src/model/pretrained.py
+@@ -54,7 +54,7 @@ class PretrainedModelLoader():
+                  return_dict: bool = True,  # False
+                  device_map: str = 'auto',
+                  low_cpu_mem_usage: bool = True,
+-                 torch_dtype: str = 'bfloat16',
++                 torch_dtype: str = 'float32',
+                  rope_theta: float = 10000.,
+                  attn_implementation: str = 'sdpa',  # eager
+                  load_in_8bit: bool = False,
+@@ -95,7 +95,7 @@ class PretrainedModelLoader():
+             # bnb_config = BitsAndBytesConfig(
+             #     load_in_8bit=load_in_8bit,
+             #     load_in_4bit=load_in_4bit,
+-            #     bnb_4bit_compute_dtype=torch.bfloat16,
++            #     bnb_4bit_compute_dtype=torch.float32,
+             #     bnb_4bit_use_double_quant=True,
+             #     bnb_4bit_quant_type="nf4",
+             # )
+diff --git a/src/trainer/default_lm.py b/src/trainer/default_lm.py
+index 89ecb0c..4f5079a 100644
+--- a/src/trainer/default_lm.py
++++ b/src/trainer/default_lm.py
+@@ -2,6 +2,10 @@
+ Default trainer class for training models
+ """
+ from collections import OrderedDict
++from contextlib import nullcontext
++import time
++import os
++
+ from os.path import join
+ from argparse import ArgumentParser
+ from tqdm import tqdm
+@@ -17,6 +21,49 @@ from torch.optim.lr_scheduler import LRScheduler
+ from .optim import get_optimizer, get_scheduler
+ from .utils import decode_samples
+ 
++from src.router.action_templates import DEFAULT_ACTIONS
++from src.router.feature_extractor import (
++    build_preference_tensor,
++    extract_router_features_from_batch,
++)
++from src.router.hybrid_objective import (
++    compute_action_cost_penalty,
++    compute_runtime_reward,
++)
++from src.router.hybrid_router import (
++    PreferenceConditionedRouter,
++)
++from src.router.replay_logger import ReplayLogger
++
++def set_runtime_hybrid_cfg(model, cfg):
++    visited = set()
++    m = model
++
++    while True:
++        if id(m) in visited:
++            break
++        visited.add(id(m))
++
++        if hasattr(m, "get_runtime_hybrid_cfg") and hasattr(m, "layers"):
++            setattr(m, "_runtime_hybrid_cfg", cfg)
++            print("[set_runtime_hybrid_cfg] attached to:", type(m), cfg)
++            return
++
++        if hasattr(m, "module"):
++            m = m.module
++            continue
++
++        if hasattr(m, "base_model"):
++            m = m.base_model
++            continue
++
++        if hasattr(m, "model"):
++            m = m.model
++            continue
++
++        break
++
++    raise RuntimeError("Could not find LolcatsLlamaModel to attach _runtime_hybrid_cfg")
+ 
+ class OurTrainer():
+     """
+@@ -39,12 +86,12 @@ class OurTrainer():
+                  lr_scheduler_args: dict = None,
+                  greater_is_better: bool = False,
+                  metric_for_best_model: str = 'eval/loss',
+-                 num_train_epochs: int = 2,
+-                 gradient_accumulation_steps: int = 1,
++                 num_train_epochs: int = 30,
++                 gradient_accumulation_steps: int = 20,
+                  evaluation_strategy: str = 'steps',
+                  load_best_model_at_end: bool = True,
+                  logging_steps: int = 100,
+-                 max_steps: int = -1,
++                 max_steps: int = 10,
+                  eval_steps: int = 100,
+                  max_eval_batches: int = -1,
+                  print_samples: bool = False,
+@@ -57,6 +104,58 @@ class OurTrainer():
+         self.grad_step = 0  # Total gradient updates
+         self.compute_loss_backprop = False  # Whether we backprop in self.compute_loss
+ 
++        def _arg(name: str, default):
++            value = getattr(args, name, default)
++            return default if value is None else value
++
++
++        self.forced_action_idx = None
++        self.enable_router = _arg("enable_router", True)
++        self.enable_online_router = _arg("enable_online_router", True)
++        self.router_update_in_eval = _arg("router_update_in_eval", False)
++        self.router_greedy_after_warmup = _arg("router_greedy_after_warmup", False)
++        self.router_warmup_steps = int(_arg("router_warmup_steps", 0))
++        self.router_temperature = float(_arg("router_temperature", 1.5))
++        self.router_entropy_coef = float(_arg("router_entropy_coef", 1e-3))
++        self.lambda_latency = float(_arg("lambda_latency", 0.0))
++        self.lambda_cost = float(_arg("router_lambda_cost", 0.1))
++        self.router_quality_weight = float(_arg("router_quality_weight", 1.0))
++        self.router_cost_weight = float(_arg("router_cost_weight", 0.1))
++        self.router_latency_weight = float(_arg("router_latency_weight", 0.0))
++        self.router_online_steps = 0
++        self.router_updates_applied = 0
++        self.router_actions = DEFAULT_ACTIONS
++        router_hidden_dim = int(_arg("router_hidden_dim", 64))
++        self.router = PreferenceConditionedRouter(
++            feature_dim=4,
++            num_actions=len(self.router_actions),
++            hidden_dim=router_hidden_dim,
++        ).to(device)
++        router_lr = float(_arg("router_lr", 1e-3))
++        self.router_optimizer = torch.optim.Adam(self.router.parameters(), lr=router_lr)
++        self.router_baseline = 0.0
++        self.router_checkpoint_path = _arg("router_checkpoint_path", None)
++        self.router_save_path = _arg("router_save_path", None)
++        self.router_replay_path = _arg("router_replay_path", None)
++        self.router_replay_flush_interval = int(_arg("router_replay_flush_interval", 50))
++        self.router_logger = (
++            ReplayLogger(self.router_replay_path) if self.router_replay_path else None
++        )
++        if self.router_checkpoint_path:
++            router_state = torch.load(self.router_checkpoint_path, map_location=device)
++            if "model" in router_state:
++                self.router.load_state_dict(router_state["model"], strict=True)
++                if "optimizer" in router_state:
++                    self.router_optimizer.load_state_dict(router_state["optimizer"])
++                self.router_baseline = float(router_state.get("baseline", 0.0))
++                self.router_online_steps = int(router_state.get("online_steps", 0))
++                self.router_updates_applied = int(router_state.get("updates_applied", 0))
++            else:
++                self.router.load_state_dict(router_state, strict=True)
++            print(f"-> Loaded router checkpoint from {self.router_checkpoint_path}")
++
++
++
+         if optimizer_and_scheduler is None:
+             assert optimizer_args is not None and lr_scheduler_args is not None
+             self.optimizer = get_optimizer(model=self.model, **optimizer_args)
+@@ -70,6 +169,7 @@ class OurTrainer():
+ 
+         # Dataloaders
+         self.train_loader = train_loader
++
+         self.eval_loader = eval_loader
+ 
+         self.device = device
+@@ -111,6 +211,155 @@ class OurTrainer():
+         if save_checkpoints:  # Also initializes best_val_metrics
+             self.init_checkpointing(args=args, checkpoint_suffix=checkpoint_suffix)
+ 
++    def _build_router_prefs(self, batch_size: int, device: torch.device) -> torch.Tensor:
++        return build_preference_tensor(
++            batch_size=batch_size,
++            quality_weight=self.router_quality_weight,
++            cost_weight=self.router_cost_weight,
++            latency_weight=self.router_latency_weight,
++            device=device,
++        )
++
++    def _should_update_router(self, model: nn.Module) -> bool:
++        if not self.enable_router or not self.enable_online_router:
++            return False
++        if self.forced_action_idx is not None:
++            return False
++        if self.router_update_in_eval:
++            return torch.is_grad_enabled()
++        return model.training and torch.is_grad_enabled()
++
++    def _select_router_action(
++        self,
++        batch_probs: torch.Tensor,
++        update_router: bool,
++    ) -> tuple[int, torch.Tensor | None, torch.distributions.Categorical | None]:
++        if self.forced_action_idx is not None:
++            return int(self.forced_action_idx), None, None
++
++        dist = torch.distributions.Categorical(probs=batch_probs)
++        if update_router:
++            if self.router_online_steps < self.router_warmup_steps:
++                action = dist.sample()
++            elif self.router_greedy_after_warmup:
++                action = batch_probs.argmax(dim=-1)
++            else:
++                action = dist.sample()
++            return int(action.item()), action, dist
++
++        return int(batch_probs.argmax(dim=-1).item()), None, None
++
++    def _maybe_log_router_step(
++        self,
++        *,
++        action_idx: int,
++        cfg,
++        features: torch.Tensor,
++        prefs: torch.Tensor,
++        batch_probs: torch.Tensor,
++        loss: torch.Tensor,
++        forward_ms: float,
++        reward: float,
++        router_loss_value: float,
++        updated: bool,
++    ) -> None:
++        if self.router_logger is None:
++            return
++        record = {
++            "step": int(self.router_online_steps),
++            "updated": bool(updated),
++            "action_idx": int(action_idx),
++            "action_name": getattr(cfg, "name", f"action_{action_idx}"),
++            "window_size": int(cfg.window_size),
++            "mix_alpha": float(getattr(cfg, "mix_alpha", 0.5)),
++            "preserve_softmax_layers": int(getattr(cfg, "preserve_softmax_layers", 0)),
++            "mode": getattr(cfg, "mode", "balanced"),
++            "loss": float(loss.detach().cpu()),
++            "forward_ms": float(forward_ms),
++            "reward": float(reward),
++            "router_loss": float(router_loss_value),
++            "baseline": float(self.router_baseline),
++            "mean_features": features.mean(dim=0).detach().cpu().tolist(),
++            "prefs": prefs[0].detach().cpu().tolist(),
++            "batch_probs": batch_probs.squeeze(0).detach().cpu().tolist(),
++        }
++        self.router_logger.log(record)
++        if self.router_online_steps % self.router_replay_flush_interval == 0:
++            self.router_logger.flush()
++
++    def save_router_state(self, save_path: str = None) -> str | None:
++        save_path = save_path or self.router_save_path
++        if save_path is None:
++            return None
++        save_dir = os.path.dirname(save_path)
++        if save_dir != "":
++            os.makedirs(save_dir, exist_ok=True)
++        torch.save(
++            {
++                "model": self.router.state_dict(),
++                "optimizer": self.router_optimizer.state_dict(),
++                "baseline": float(self.router_baseline),
++                "online_steps": int(self.router_online_steps),
++                "updates_applied": int(self.router_updates_applied),
++            },
++            save_path,
++        )
++        print(f"-> Saved router checkpoint to {save_path}")
++        return save_path
++
++    def adapt_router_online(
++        self,
++        model: nn.Module,
++        dataloader: DataLoader = None,
++        max_batches: int = 50,
++        save_router: bool = True,
++    ) -> dict[any]:
++        dataloader = self.eval_loader if dataloader is None else dataloader
++        old_training = model.training
++        old_eval_update = self.router_update_in_eval
++        old_forced = self.forced_action_idx
++
++        self.router_update_in_eval = True
++        self.forced_action_idx = None
++        model.eval()
++
++        losses = []
++        rewards = []
++        latencies = []
++        updates_before = self.router_updates_applied
++
++        try:
++            for i, batch in enumerate(dataloader):
++                if i >= max_batches:
++                    break
++                with torch.enable_grad():
++                    loss, info = self.compute___loss(model, batch, sample_idx=i)
++                losses.append(float(loss.detach().cpu()))
++                rewards.append(float(info["router_reward"]))
++                latencies.append(float(info["forward_ms"]))
++        finally:
++            self.router_update_in_eval = old_eval_update
++            self.forced_action_idx = old_forced
++            if old_training:
++                model.train()
++
++        if self.router_logger is not None:
++            self.router_logger.flush()
++        if save_router:
++            self.save_router_state()
++
++        num_updates = self.router_updates_applied - updates_before
++        summary = {
++            "num_batches": len(losses),
++            "num_updates": int(num_updates),
++            "avg_loss": sum(losses) / len(losses) if losses else float("nan"),
++            "avg_reward": sum(rewards) / len(rewards) if rewards else float("nan"),
++            "avg_forward_ms": sum(latencies) / len(latencies) if latencies else float("nan"),
++        }
++        print("-> Online router adaptation summary:", summary)
++        return summary
++
++
+     def train(self) -> nn.Module:
+         """
+         Entire training run
+@@ -134,6 +383,10 @@ class OurTrainer():
+             except FileNotFoundError as e:
+                 print(e)
+                 print('-> Returning most recent model instead')
++        if self.router_logger is not None:
++            self.router_logger.flush()
++        if self.router_updates_applied > 0:
++            self.save_router_state()
+         return model            
+ 
+     def train_step(self, model: nn.Module, epoch: int) -> nn.Module:
+@@ -159,17 +412,27 @@ class OurTrainer():
+             self.compute_eval_metrics(model, step=self.grad_step)
+         
+         # model.to(self.device)
++        
+         for ix, data in enumerate(pbar):
+-            loss, train_metrics = self.compute_loss(model, data, 
+-                                                    sample_idx=ix)
+-            loss /= accum_iter
++            with torch.enable_grad():
++                model.train()
++                loss, train_metrics = self.compute___loss(
++                    model, data, sample_idx=ix
++                )
++                loss = loss / accum_iter                    
++            '''
+             if not self.compute_loss_backprop:
+-                # loss.backward() did not occur in compute_loss
+-                try:
++                if loss.requires_grad:
+                     with torch.autograd.set_detect_anomaly(True):
++                        print("grad_enabled =", torch.is_grad_enabled())
++                        print("model.training =", model.training)
++                        print("loss.requires_grad =", loss.requires_grad)
++                        print("loss.grad_fn =", loss.grad_fn)
+                         loss.backward()
+-                except Exception as e:
+-                    breakpoint()
++                else:
++                    print("skip main backward: loss has no grad graph")
++                                    #except Exception as e:
++                        #    breakpoint()
+             if (self.step + 1) % accum_iter == 0:  # and self.step != 0:
+                 self.optimizer.step()
+                 if not self.scheduler_step_after_epoch and self.scheduler is not None:
+@@ -180,6 +443,24 @@ class OurTrainer():
+                     loss = loss.detach().cpu().item()
+ 
+             self.step += 1
++            '''
++            did_main_backward = False
++
++            if not self.compute_loss_backprop:
++                if loss.requires_grad:
++                    with torch.autograd.set_detect_anomaly(True):
++                        loss.backward()
++                    did_main_backward = True
++                else:
++                    print("skip main backward: loss has no grad graph")
++
++            if (self.step + 1) % accum_iter == 0:
++                if did_main_backward:
++                    self.optimizer.step()
++                    if not self.scheduler_step_after_epoch and self.scheduler is not None:
++                        self.scheduler.step()
++                self.optimizer.zero_grad()
++                self.grad_step += 1
+             if not isinstance(loss, float):
+                 total_loss += loss.item()
+             else:
+@@ -293,7 +574,7 @@ class OurTrainer():
+         step_eval_metrics = {}
+         with torch.no_grad():
+             for ix, data in enumerate(pbar):
+-                loss, eval_metrics = self.compute_loss(model, data)
++                loss, eval_metrics = self.compute___loss(model, data)
+                 if not self.compute_loss_backprop:
+                     loss = loss.item()  # otherwise already float
+                 if ix == 0:
+@@ -321,7 +602,7 @@ class OurTrainer():
+             torch.cuda.empty_cache()
+         return step_eval_metrics
+ 
+-    def compute_loss(self, model: nn.Module, data: torch.Tensor,
++    '''def compute_loss(self, model: nn.Module, data: torch.Tensor,
+                      sample_idx: int = None, **kwargs: any,
+                      ) -> tuple[torch.Tensor, dict[any]]:
+         """
+@@ -335,7 +616,7 @@ class OurTrainer():
+         - sample_idx: int, index of batch in dataset
+         """
+         input_keys = {'input_ids', 'attention_mask'}
+-        inputs = {k: v.to(model.device) 
++        inputs = {k: v 
+                   for k, v in data.items() if k in input_keys}  
+ 
+         outputs = model(**inputs, output_attentions=False, use_cache=False)
+@@ -359,7 +640,371 @@ class OurTrainer():
+ 
+         targets = targets.cpu()
+         outputs = outputs.cpu()
+-        return loss, {'ppl': torch.exp(loss).item(), 'seq_len': targets.shape[-1] + 1}
++        return loss, {'ppl': torch.exp(loss).item(), 'seq_len': targets.shape[-1] + 1}'''
++    
++
++
++    '''
++    def compute_loss(self, model: nn.Module, data: torch.Tensor,
++                 sample_idx: int = None, **kwargs: any,
++                 ) -> tuple[torch.Tensor, dict[any]]:
++    
++
++        # 1) 找“输入应该先送到哪张卡”
++        # 单卡时就是 cuda:0；device_map=auto 时通常是 embedding 所在设备
++        try:
++            input_device = model.get_input_embeddings().weight.device
++        except Exception:
++            input_device = next(model.parameters()).device
++
++        # 2) 把可能需要的输入都一起带上
++        input_keys = {'input_ids', 'attention_mask', 'position_ids'}
++
++        inputs = {}
++        for k, v in data.items():
++            if k in input_keys:
++                if isinstance(v, torch.Tensor):
++                    inputs[k] = v.to(input_device, non_blocking=True)
++                else:
++                    inputs[k] = v
++
++        # 3) 前向
++
++                # 是否允许更新 router
++        update_router = self._should_update_router(model)
++
++        # 1) router 选动作
++        features = extract_router_features_from_batch(data).to(input_device)
++
++        prefs = self._build_router_prefs(features.size(0), input_device)
++
++        if update_router:
++            router_logits = self.router(features, prefs)
++            probs = torch.softmax(router_logits, dim=-1)
++            dist = torch.distributions.Categorical(probs=probs)
++            action = dist.sample()
++            action_idx = int(action[0].item())
++        else:
++            with torch.no_grad():
++                router_logits = self.router(features, prefs)
++                probs = torch.softmax(router_logits, dim=-1)
++                action = probs.argmax(dim=-1)   # eval 时直接 greedy 更稳
++                action_idx = int(action[0].item())
++            dist = None
++
++        cfg = self.router_actions[action_idx]
++        set_runtime_hybrid_cfg(model, {
++            "window_size": cfg.window_size,
++            "decode_window_size": cfg.window_size,
++        })
++
++        # 2) 主模型前向
++        outputs = model(**inputs, output_attentions=False, use_cache=False)
++        logits = outputs.get('logits')[..., :-1, :].contiguous()
++        targets = data.get('labels')[..., 1:].contiguous().to(logits.device, non_blocking=True)
++
++        logits = logits.view(-1, logits.shape[-1])
++        targets = targets.view(-1)
++        loss = self.criterion(logits, targets)
++
++        # 3) 只在训练时更新 router
++        if update_router:
++            reward = (-loss.detach().float()).item() - self.lambda_cost * (cfg.window_size / 128.0)
++            adv = reward - self.router_baseline
++            self.router_baseline = 0.9 * self.router_baseline + 0.1 * reward
++
++            # 这里直接用 sample 出来的 action tensor
++            log_prob = dist.log_prob(action)
++            router_loss = -(log_prob[0] * adv)
++
++            self.router_optimizer.zero_grad()
++            router_loss.backward()
++            self.router_optimizer.step()
++            
++       
++        
++
++        
++        # 5) 只为日志计算 ppl
++        loss_for_log = loss.detach().float().cpu()
++        ppl = torch.exp(loss_for_log).item()
++
++        return loss, {'ppl': ppl, 'seq_len': targets.shape[-1] + 1}
++    '''
++
++    def compute___loss(
++    self,
++    model: nn.Module,
++    data: torch.Tensor,
++    sample_idx: int = None,
++    **kwargs: any,
++) -> tuple[torch.Tensor, dict[any]]:
++
++        # 1) 找输入设备
++        try:
++            input_device = model.get_input_embeddings().weight.device
++        except Exception:
++            input_device = next(model.parameters()).device
++
++        # 2) 搬输入
++        input_keys = {'input_ids', 'attention_mask', 'position_ids'}
++        inputs = {}
++        for k, v in data.items():
++            if k in input_keys:
++                if isinstance(v, torch.Tensor):
++                    inputs[k] = v.to(input_device, non_blocking=True)
++                else:
++                    inputs[k] = v
++
++        labels = data.get('labels')
++        if isinstance(labels, torch.Tensor):
++            labels = labels.to(input_device, non_blocking=True)
++
++        # Seq2seq-style eval batches can arrive as:
++        #   input_ids = prompt
++        #   labels    = target
++        # For causal-LM loss we need teacher-forcing inputs:
++        #   input_ids = prompt + target
++        #   labels    = [-100] * len(prompt) + target
++        if (
++            isinstance(labels, torch.Tensor)
++            and "input_ids" in inputs
++            and inputs["input_ids"].shape[-1] != labels.shape[-1]
++        ):
++            input_ids = inputs["input_ids"]
++            attention_mask = inputs.get("attention_mask")
++
++            merged_input_ids = []
++            merged_attention_mask = []
++            merged_labels = []
++
++            batch_size = input_ids.size(0)
++            for b in range(batch_size):
++                prompt_mask = (
++                    attention_mask[b].bool()
++                    if attention_mask is not None
++                    else torch.ones_like(input_ids[b], dtype=torch.bool)
++                )
++                prompt_ids = input_ids[b][prompt_mask]
++                target_ids = labels[b][labels[b] != -100]
++
++                full_input_ids = torch.cat([prompt_ids, target_ids], dim=0)
++                full_labels = torch.cat([
++                    torch.full_like(prompt_ids, -100),
++                    target_ids,
++                ], dim=0)
++                full_attention_mask = torch.ones_like(full_input_ids)
++
++                merged_input_ids.append(full_input_ids)
++                merged_labels.append(full_labels)
++                merged_attention_mask.append(full_attention_mask)
++
++            max_len = max(x.size(0) for x in merged_input_ids)
++            pad_token_id = getattr(self.tokenizer, "pad_token_id", None)
++            if pad_token_id is None:
++                pad_token_id = getattr(self.tokenizer, "eos_token_id", 0)
++
++            padded_input_ids = input_ids.new_full((batch_size, max_len), pad_token_id)
++            padded_attention_mask = input_ids.new_zeros((batch_size, max_len))
++            padded_labels = labels.new_full((batch_size, max_len), -100)
++
++            for b in range(batch_size):
++                cur_len = merged_input_ids[b].size(0)
++                padded_input_ids[b, :cur_len] = merged_input_ids[b]
++                padded_attention_mask[b, :cur_len] = merged_attention_mask[b]
++                padded_labels[b, :cur_len] = merged_labels[b]
++
++            inputs["input_ids"] = padded_input_ids
++            inputs["attention_mask"] = padded_attention_mask
++            labels = padded_labels
++
++        seq_len = labels.shape[-1]
++
++        # 是否允许更新 router
++        update_router = self._should_update_router(model)
++
++        features = extract_router_features_from_batch(data).to(input_device)
++
++        prefs = self._build_router_prefs(features.size(0), input_device)
++
++        router_logits = self.router(features, prefs)              # [B, A]
++        temperature = getattr(self, "router_temperature", 1.5)
++        probs = torch.softmax(router_logits / temperature, dim=-1)  # [B, A]
++        batch_probs = probs.mean(dim=0, keepdim=True)               # [1, A]
++
++        action_idx, action, dist = self._select_router_action(batch_probs, update_router)
++
++        cfg = self.router_actions[action_idx]
++
++
++
++
++
++
++
++
++        # 3) router 选 batch-level action
++        
++        set_runtime_hybrid_cfg(model, {
++            "window_size": cfg.window_size,
++            "decode_window_size": cfg.window_size,
++            "mix_alpha": getattr(cfg, "mix_alpha", 0.5),
++            "mode": getattr(cfg, "mode", "balanced"),
++            "preserve_softmax_layers": getattr(cfg, "preserve_softmax_layers", 0),
++            "action_name": getattr(cfg, "name", f"action_{action_idx}"),
++        })
++
++        
++        if input_device.type == "cuda":
++            torch.cuda.synchronize(device=input_device)
++        forward_start = time.perf_counter()
++        model_forward_context = (
++            torch.no_grad if (update_router and not model.training) else nullcontext
++        )
++        with model_forward_context():
++            outputs = model(**inputs, output_attentions=False, use_cache=False)
++        if input_device.type == "cuda":
++            torch.cuda.synchronize(device=input_device)
++        forward_ms = (time.perf_counter() - forward_start) * 1000.0
++        raw_logits = outputs.get("logits")                         # [B, T, V]
++        shift_logits = raw_logits[:, :-1, :].contiguous()         # [B, T-1, V]
++        shift_labels = labels[:, 1:].contiguous()                 # [B, T-1]
++
++        print("raw_logits.shape:", tuple(raw_logits.shape))
++        print("shift_logits.shape:", tuple(shift_logits.shape))
++        print("shift_labels.shape:", tuple(shift_labels.shape))
++
++        logits = shift_logits.view(-1, shift_logits.size(-1))     # [(B*(T-1)), V]
++        targets = shift_labels.view(-1)                           # [(B*(T-1))]
++
++        print("final logits.shape:", tuple(logits.shape))
++        print("final targets.shape:", tuple(targets.shape))
++
++        loss = self.criterion(logits, targets)
++
++
++        '''# 4) 主模型前向
++        outputs = model(**inputs, output_attentions=False, use_cache=False)
++        logits = outputs.get('logits')[..., :-1, :].contiguous()
++        targets = labels[..., 1:].contiguous().to(logits.device, non_blocking=True)
++
++        logits = logits.view(-1, logits.shape[-1])
++        targets = targets.view(-1)
++
++
++        print("=== debug compute___loss ===")
++        print("logits.shape:", logits.shape)
++        print("targets.shape:", targets.shape)
++        print("logits.ndim:", logits.ndim)
++        print("targets.ndim:", targets.ndim)
++
++        
++
++        if hasattr(logits, "dtype"):
++            print("logits.dtype:", logits.dtype)
++        if hasattr(targets, "dtype"):
++            print("targets.dtype:", targets.dtype)
++
++
++        loss = self.criterion(logits, targets)'''
++
++        #raw_logits = outputs.get("logits")
++        print("raw_logits.requires_grad =", raw_logits.requires_grad)
++        print("raw_logits.grad_fn =", raw_logits.grad_fn)
++
++        num_trainable = sum(p.requires_grad for p in model.parameters())
++        print("num_trainable_params =", num_trainable)
++
++        found = False
++        for name, p in model.named_parameters():
++            if p.requires_grad:
++                print("example trainable param:", name, tuple(p.shape))
++                found = True
++                break
++        if not found:
++            print("NO trainable params found in model")
++
++        # 5) router policy gradient 更新
++        router_loss_value = 0.0
++        reward = 0.0
++        if update_router:
++            action_cost = compute_action_cost_penalty(
++                action_name=getattr(cfg, "name", f"action_{action_idx}"),
++                window_size=cfg.window_size,
++                mix_alpha=getattr(cfg, "mix_alpha", 0.5),
++                preserve_softmax_layers=getattr(cfg, "preserve_softmax_layers", 0),
++                mode=getattr(cfg, "mode", "balanced"),
++                device=input_device,
++            )
++
++            reward = compute_runtime_reward(
++                lm_loss_value=float(loss.detach().cpu()),
++                forward_ms=float(forward_ms),
++                action_cost_value=float(action_cost.detach().cpu()),
++                quality_weight=self.router_quality_weight,
++                latency_weight=self.router_latency_weight,
++                cost_weight=self.router_cost_weight,
++            ) - self.lambda_cost * float(action_cost.detach().cpu())
++            adv = reward - self.router_baseline
++            self.router_baseline = 0.95 * self.router_baseline + 0.05 * reward
++
++            log_prob = dist.log_prob(action)   # [1]
++            entropy = -(batch_probs * batch_probs.clamp_min(1e-8).log()).sum(dim=-1).mean()
++
++            router_loss = -(log_prob * adv).mean() - self.router_entropy_coef * entropy
++
++            self.router_optimizer.zero_grad()
++            router_loss.backward()
++            self.router_optimizer.step()
++
++            router_loss_value = float(router_loss.detach().cpu())
++            self.router_updates_applied += 1
++
++        self.router_online_steps += 1
++        self._maybe_log_router_step(
++            action_idx=action_idx,
++            cfg=cfg,
++            features=features,
++            prefs=prefs,
++            batch_probs=batch_probs,
++            loss=loss,
++            forward_ms=forward_ms,
++            reward=reward,
++            router_loss_value=router_loss_value,
++            updated=update_router,
++        )
++
++        # 6) 日志
++        loss_for_log = loss.detach().float().cpu()
++        ppl = torch.exp(loss_for_log).item()
++        '''
++        info = {
++            'ppl': ppl,
++            'seq_len': seq_len,
++            'router_action_idx': action_idx,
++            'router_action_name': getattr(cfg, "name", f"action_{action_idx}"),
++            'router_window_size': cfg.window_size,
++            'router_mix_alpha': getattr(cfg, "mix_alpha", 0.5),
++            'router_mode': getattr(cfg, "mode", "balanced"),
++            'router_reward': reward,
++            'router_baseline': float(self.router_baseline),
++            'router_loss': router_loss_value,
++        }
++        '''
++        info = {
++    'ppl': float(ppl),
++    'seq_len': float(seq_len),
++    'forward_ms': float(forward_ms),
++    'router_action_idx': float(action_idx),
++    'router_window_size': float(cfg.window_size),
++    'router_mix_alpha': float(getattr(cfg, "mix_alpha", 0.5)),
++    'router_preserve_softmax_layers': float(getattr(cfg, "preserve_softmax_layers", 0)),
++    'router_updated': float(1.0 if update_router else 0.0),
++    'router_reward': float(reward),
++    'router_baseline': float(self.router_baseline),
++    'router_loss': float(router_loss_value),
++}
++        return loss, info
+ 
+     def save_trainable_weights(self, model: nn.Module):
+         """
+@@ -392,6 +1037,13 @@ class OurTrainer():
+             self.results_path = self.best_val_checkpoint_path.replace(
+                 '.pt', '.csv').replace(args.checkpoint_dir, args.results_dir)
+             print(f'-> Saving results to {self.results_path}')
++        if self.router_save_path is None:
++            self.router_save_path = self.best_val_checkpoint_path.replace('.pt', '_router.pt')
++            print(f'-> Saving router checkpoint to {self.router_save_path}')
++        if self.router_replay_path is None and self.results_path is not None:
++            self.router_replay_path = self.results_path.replace('.csv', '_router_replay.json')
++            self.router_logger = ReplayLogger(self.router_replay_path)
++            print(f'-> Saving router replay log to {self.router_replay_path}')
+ 
+         # Best metric setup
+         self.best_val_metric = 0 if self.greater_is_better else 1e10
+@@ -404,3 +1056,126 @@ class OurTrainer():
+         if self.metric_for_best_model is not None:
+             if 'eval' not in self.metric_for_best_model:
+                 self.metric_for_best_model = f'eval/{self.metric_for_best_model}'
++    '''
++    def sweep_router_actions(self, model, max_batches: int = 20):
++        """
++        固定每个 action，在同一小段 eval 数据上跑一遍，
++        比较 ppl / latency / loss。
++        """
++        results = []
++
++        old_forced = getattr(self, "forced_action_idx", None)
++
++        for action_idx, action_cfg in enumerate(self.router_actions):
++            self.forced_action_idx = action_idx
++
++            ppl_list = []
++            latency_list = []
++            loss_list = []
++
++            for i, batch in enumerate(self.eval_loader):
++                if i >= max_batches:
++                    break
++
++                with torch.no_grad():
++                    loss, info = self.compute_loss()
++
++                loss_list.append(float(loss.detach().cpu()))
++                ppl_list.append(float(info["ppl"]))
++                latency_list.append(float(info["forward_ms"]))
++
++            result = {
++                "action_idx": action_idx,
++                "name": getattr(action_cfg, "name", f"action_{action_idx}"),
++                "window_size": int(action_cfg.window_size),
++                "mix_alpha": float(getattr(action_cfg, "mix_alpha", 0.5)),
++                "preserve_softmax_layers": int(getattr(action_cfg, "preserve_softmax_layers", 0)),
++                "avg_loss": sum(loss_list) / len(loss_list),
++                "avg_ppl": sum(ppl_list) / len(ppl_list),
++                "avg_forward_ms": sum(latency_list) / len(latency_list),
++            }
++            print(result)
++            results.append(result)
++
++        self.forced_action_idx = old_forced
++        return results
++        '''
++    def sweep_router_actions(self, model, max_batches: int = 20):
++        """
++        固定每个 action，在同一小段 eval 数据上跑一遍，
++        比较 ppl / latency / loss。
++        """
++        results = []
++
++        old_forced = getattr(self, "forced_action_idx", None)
++        old_training = model.training
++
++        model.eval()
++
++        try:
++            for action_idx, action_cfg in enumerate(self.router_actions):
++                self.forced_action_idx = action_idx
++
++                ppl_list = []
++                latency_list = []
++                loss_list = []
++
++                for i, batch in enumerate(self.eval_loader):
++                    if i >= max_batches:
++                        break
++
++                    global_step = action_idx * max_batches + i
++
++                    with torch.no_grad():
++                        loss, info = self.compute___loss(model, batch, global_step)
++
++                    loss_list.append(float(loss.detach().cpu()))
++                    ppl_list.append(float(info["ppl"]))
++                    latency_list.append(float(info["forward_ms"]))
++
++                if len(loss_list) == 0:
++                    result = {
++                        "action_idx": action_idx,
++                        "name": getattr(action_cfg, "name", f"action_{action_idx}"),
++                        "window_size": int(action_cfg.window_size),
++                        "mix_alpha": float(getattr(action_cfg, "mix_alpha", 0.5)),
++                        "preserve_softmax_layers": int(getattr(action_cfg, "preserve_softmax_layers", 0)),
++                        "avg_loss": float("nan"),
++                        "avg_ppl": float("nan"),
++                        "avg_forward_ms": float("nan"),
++                    }
++                else:
++                    result = {
++                        "action_idx": action_idx,
++                        "name": getattr(action_cfg, "name", f"action_{action_idx}"),
++                        "window_size": int(action_cfg.window_size),
++                        "mix_alpha": float(getattr(action_cfg, "mix_alpha", 0.5)),
++                        "preserve_softmax_layers": int(getattr(action_cfg, "preserve_softmax_layers", 0)),
++                        "avg_loss": sum(loss_list) / len(loss_list),
++                        "avg_ppl": sum(ppl_list) / len(ppl_list),
++                        "avg_forward_ms": sum(latency_list) / len(latency_list),
++                    }
++
++                print(result)
++                results.append(result)
++
++        finally:
++            self.forced_action_idx = old_forced
++            if old_training:
++                model.train()
++
++        print(f"-> Router sweep results_path: {self.results_path}")
++        print(f"-> Router sweep num_results: {len(results)}")
++        if self.results_path is not None and len(results) > 0:
++            sweep_path = self.results_path.replace(".csv", "_router_sweep.csv")
++            sweep_dir = os.path.dirname(sweep_path)
++            if sweep_dir != "":
++                os.makedirs(sweep_dir, exist_ok=True)
++            pd.DataFrame(results).to_csv(sweep_path, index=False)
++            print(f"-> Saving router sweep results to {sweep_path}")
++        elif self.results_path is None:
++            print("-> Skipping router sweep save: trainer.results_path is None")
++        else:
++            print("-> Skipping router sweep save: results is empty")
++
++        return results
+diff --git a/src/trainer/distill_attention_xent_mse.py b/src/trainer/distill_attention_xent_mse.py
+index 68a9bd2..987b2fb 100644
+--- a/src/trainer/distill_attention_xent_mse.py
++++ b/src/trainer/distill_attention_xent_mse.py
+@@ -29,9 +29,10 @@ class OurTrainer(DefaultTrainer):
+         self.criterion_mse = nn.MSELoss(reduction='mean')
+         self.mse_factor = mse_factor
+         self.xent_factor = xent_factor
++        
+         self.compute_loss_backprop = False  # Whether we backprop in self.compute_loss
+ 
+-    def compute_loss(self, model: nn.Module, data: dict[torch.Tensor],
++    '''def compute_loss(self, model: nn.Module, data: dict[torch.Tensor],
+                      sample_idx: int = None, **kwargs: any,) -> tuple[torch.Tensor, dict[any]]:
+         """
+         Attention distillation ("attention transfer")
+@@ -84,4 +85,92 @@ class OurTrainer(DefaultTrainer):
+                        'loss_mse': loss_mse.item() if self.mse_factor > 0 else 0, 
+                        'mse_factor': self.mse_factor, 
+                        'xent_factor': self.xent_factor}
++        return loss, outputs'''
++    
++
++    def compute_loss(self, model: nn.Module, data: dict[torch.Tensor],
++                 sample_idx: int = None, **kwargs: any,) -> tuple[torch.Tensor, dict[any]]:
++        """
++        Attention distillation ("attention transfer")
++        - For each layer and head, get attentions and train to 
++        minimize some combo of MSE and cross-entropy loss
++        """
++        inputs = {k: v.to(model.device) for k, v in data.items() if k != 'labels'}
++        outputs = model(**inputs, output_attentions=True, use_cache=False)
++        outputs = outputs.get('attentions')
++
++        loss_mse = 0
++        loss_xent = 0
++        n_layers = 0
++        softmax_layers = []
++
++        for layer_idx, attns in enumerate(outputs):
++            if attns is None:
++                softmax_layers.append(layer_idx)
++                continue
++
++            # 某些层可能直接返回 tensor 或别的结构，跳过
++            if not isinstance(attns, (tuple, list)) or len(attns) != 2:
++                continue
++
++            did_use_layer = False
++
++            # ---- Cross-entropy on attention weights ----
++            if self.xent_factor > 0:
++                attn_pair = attns[0]
++                if (
++                    attn_pair is not None
++                    and isinstance(attn_pair, (tuple, list))
++                    and len(attn_pair) == 2
++                    and attn_pair[0] is not None
++                    and attn_pair[1] is not None
++                ):
++                    a_pred, a_true = attn_pair
++                    a_pred = a_pred.clamp(min=1e-12).log()  # CrossEntropyLoss expects logits
++                    k_len = a_true.shape[-1]
++                    a_pred = a_pred.contiguous().view(-1, k_len)
++                    a_true = a_true.contiguous().view(-1, k_len)
++                    loss_xent += self.criterion_xent(a_pred, a_true)
++                    did_use_layer = True
++
++            # ---- MSE on attention outputs ----
++            if self.mse_factor > 0:
++                out_pair = attns[1]
++                if (
++                    out_pair is not None
++                    and isinstance(out_pair, (tuple, list))
++                    and len(out_pair) == 2
++                    and out_pair[0] is not None
++                    and out_pair[1] is not None
++                ):
++                    y_pred, y_true = out_pair
++                    loss_mse += self.criterion_mse(y_pred.float(), y_true.float())
++                    did_use_layer = True
++
++            if did_use_layer:
++                n_layers += 1
++
++        if n_layers > 0:
++            loss_xent = loss_xent / n_layers * self.xent_factor
++            loss_mse = loss_mse / n_layers * self.mse_factor
++
++        loss = loss_xent + loss_mse
++
++        if 'position_ids' in data:
++            outputs = {
++                'loss_xent': loss_xent.item() if self.xent_factor > 0 else 0,
++                'loss_mse': loss_mse.item() if self.mse_factor > 0 else 0,
++                'input_len': data['position_ids'].shape[1],
++                'position_ids': data['position_ids'][0].detach().cpu().numpy(),
++                'mse_factor': self.mse_factor,
++                'xent_factor': self.xent_factor,
++            }
++        else:
++            outputs = {
++                'loss_xent': loss_xent.item() if self.xent_factor > 0 else 0,
++                'loss_mse': loss_mse.item() if self.mse_factor > 0 else 0,
++                'mse_factor': self.mse_factor,
++                'xent_factor': self.xent_factor,
++            }
++
+         return loss, outputs
+diff --git a/src/trainer/finetune_seq2seq.py b/src/trainer/finetune_seq2seq.py
+index a85cd5a..9ada259 100644
+--- a/src/trainer/finetune_seq2seq.py
++++ b/src/trainer/finetune_seq2seq.py
+@@ -1,6 +1,5 @@
+-"""
+-General seq2seq / input-output trainer
+-"""
++
++        
+ from typing import Optional
+ 
+ import numpy as np
+@@ -13,6 +12,39 @@ from tqdm import tqdm
+ from .default_lm import OurTrainer as DefaultTrainer
+ from .utils import replace_padding_tokens
+ 
++def set_runtime_hybrid_cfg(model, cfg):
++    """
++    把 cfg 挂到真正执行 forward 的 LolcatsLlamaModel 上
++    """
++    visited = set()
++    m = model
++
++    while True:
++        if id(m) in visited:
++            break
++        visited.add(id(m))
++
++        # 找到真正的 LolcatsLlamaModel
++        if hasattr(m, "get_runtime_hybrid_cfg") and hasattr(m, "layers"):
++            setattr(m, "_runtime_hybrid_cfg", cfg)
++            print("[set_runtime_hybrid_cfg] attached to:", type(m), cfg)
++            return
++
++        if hasattr(m, "module"):
++            m = m.module
++            continue
++
++        if hasattr(m, "base_model"):
++            m = m.base_model
++            continue
++
++        if hasattr(m, "model"):
++            m = m.model
++            continue
++
++        break
++
++    raise RuntimeError("Could not find LolcatsLlamaModel to attach _runtime_hybrid_cfg")
+ 
+ def compute_scrolls_metrics(eval_preds, scrolls_metric, tokenizer):
+     """
+@@ -57,11 +89,19 @@ class OurTrainer(DefaultTrainer):
+         print(f'self.print_steps:', self.print_steps)
+         # ablation sweep
+         self.max_eval_batches = 10
++        self.eval_generation_slack = int(getattr(args, 'eval_generation_slack', 8) or 8)
++        self.eval_max_new_tokens_cap = int(getattr(args, 'eval_max_new_tokens_cap', 256) or 256)
++        self.eval_max_new_tokens = getattr(args, 'eval_max_new_tokens', None)
++        if self.eval_max_new_tokens is not None:
++            self.eval_max_new_tokens = int(self.eval_max_new_tokens)
+ 
+     def init_criterion_(self):
+         pass
+ 
+-    def compute_loss(self):
++    def compute_loss(self,model: nn.Module,
++    data: torch.Tensor,
++    sample_idx: int = None,
++    **kwargs: any,):
+         pass
+ 
+     def evaluate(self, *args: any, **kwargs: any):
+@@ -79,7 +119,6 @@ class OurTrainer(DefaultTrainer):
+         total_loss = 0
+         metrics = {}
+         max_batches = self.max_eval_batches if max_batches is None else max_batches
+-        max_batches = 10  # ablation sweep
+ 
+         dataloader = (dataloader if dataloader is not None else self.eval_loader)
+ 
+@@ -93,23 +132,51 @@ class OurTrainer(DefaultTrainer):
+         
+         pbar = tqdm(dataloader, leave=False, colour='green', 
+                     desc=f'Evaluating at step {step}')
++
++
++
++        cfg = {
++    "window_size": 64,
++    "mix_alpha": 0.5,
++    "mode": "balanced",
++}
++
++        print("seq2seq-------..---")
++        set_runtime_hybrid_cfg(model, cfg)
++
++       
++
+         
+         with torch.no_grad():
+             for ix, data in enumerate(pbar):
+                 inputs = {k: v.to(self.device) for k, v in data.items() 
+                           if k in ['input_ids', 'attention_mask']}
+                 labels = data['labels']
++                valid_label_lengths = labels.ne(-100).sum(dim=-1)
++                target_len = int(valid_label_lengths.max().item()) if valid_label_lengths.numel() > 0 else 0
++                if self.eval_max_new_tokens is not None:
++                    max_new_tokens = self.eval_max_new_tokens
++                else:
++                    max_new_tokens = min(
++                        self.eval_max_new_tokens_cap,
++                        max(16, target_len + self.eval_generation_slack),
++                    )
+                 outputs = model.generate(**inputs,
+-                                         max_new_tokens=1024,  # hardcoded for now
++                                         max_new_tokens=max_new_tokens,
+                                          pad_token_id=tokenizer.pad_token_id,
++                                         eos_token_id=tokenizer.eos_token_id,
+                                          use_cache=True,).cpu()
+                 # Only save newly generated tokens
+                 pred_ids = outputs[:, data['input_ids'].shape[1]:]
+                 predictions.append(pred_ids)
+                 references.append(labels)
+-                pbar.set_description(f"Evaluating at step {step} | input_len: {data['input_ids'].shape[1]} | output_len: {labels.shape[1]}")
++                generated_len = int(pred_ids.shape[1])
++                pbar.set_description(
++                    f"Evaluating at step {step} | input_len: {data['input_ids'].shape[1]} "
++                    f"| target_len: {target_len} | gen_len: {generated_len} | max_new: {max_new_tokens}"
++                )
+ 
+-                if ix == max_batches:
++                if max_batches is not None and max_batches >= 0 and ix >= max_batches:
+                     break
+ 
+                 if (ix + 1) % self.print_steps == 0:  # 100 == 0:
+@@ -138,3 +205,4 @@ class OurTrainer(DefaultTrainer):
+                     metrics[_k] = v
+             
+         return metrics
++        

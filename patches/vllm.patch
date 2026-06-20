@@ -1,0 +1,528 @@
+diff --git a/examples/offline_inference/spec_decode.py b/examples/offline_inference/spec_decode.py
+index e60226ba6..52a6b56b0 100644
+--- a/examples/offline_inference/spec_decode.py
++++ b/examples/offline_inference/spec_decode.py
+@@ -1,8 +1,9 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+-from transformers import AutoTokenizer
++import os
+ 
++import vllm.transformers_utils.configs.lolcats_eagle  # noqa: F401
+ from vllm import LLM, SamplingParams
+ from vllm.benchmarks.datasets import add_dataset_parser, get_samples
+ from vllm.utils.argparse_utils import FlexibleArgumentParser
+@@ -62,6 +63,9 @@ def parse_args():
+     parser.add_argument("--top-p", type=float, default=1.0)
+     parser.add_argument("--top-k", type=int, default=-1)
+     parser.add_argument("--print-output", action="store_true")
++    parser.add_argument("--print-spec-tokens", action="store_true")
++    parser.add_argument("--spec-debug-max-batches", type=int, default=20)
++    parser.add_argument("--spec-debug-max-reqs", type=int, default=4)
+     parser.add_argument("--output-len", type=int, default=256)
+     parser.add_argument("--model-dir", type=str, default=None)
+     parser.add_argument("--eagle-dir", type=str, default=None)
+@@ -76,6 +80,24 @@ def parse_args():
+ 
+ 
+ def main(args):
++    if args.print_spec_tokens:
++        os.environ["VLLM_DEBUG_SPEC_TOKENS"] = "1"
++        os.environ["VLLM_DEBUG_SPEC_TOKENS_MAX_BATCHES"] = str(
++            args.spec_debug_max_batches
++        )
++        os.environ["VLLM_DEBUG_SPEC_TOKENS_MAX_REQS"] = str(
++            args.spec_debug_max_reqs
++        )
++        print(
++            "Spec token debug enabled:",
++            {
++                "max_batches": args.spec_debug_max_batches,
++                "max_reqs": args.spec_debug_max_reqs,
++                "script": __file__,
++            },
++            flush=True,
++        )
++
+     model_dir = args.model_dir
+     if args.model_dir is None:
+         if args.custom_mm_prompts:
+@@ -85,26 +107,6 @@ def main(args):
+                 "please specify model_dir to give a mm based model"
+             )
+         model_dir = "meta-llama/Llama-3.1-8B-Instruct"
+-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+-
+-    if args.custom_mm_prompts:
+-        prompts = llm_prompts = get_custom_mm_prompts(args.num_prompts)
+-    else:
+-        prompts = get_samples(args, tokenizer)
+-        if args.enable_multimodal_chat:
+-            llm_prompts = [p.prompt for p in prompts]
+-        else:
+-            # add_special_tokens is False to avoid adding bos twice
+-            # when using chat templates
+-            llm_prompts = [
+-                {
+-                    "prompt_token_ids": tokenizer.encode(
+-                        prompt.prompt, add_special_tokens=False
+-                    ),
+-                    "multi_modal_data": prompt.multi_modal_data,
+-                }
+-                for prompt in prompts
+-            ]
+     if args.method == "eagle" or args.method == "eagle3":
+         eagle_dir = args.eagle_dir
+         if args.method == "eagle" and eagle_dir is None:
+@@ -160,6 +162,28 @@ def main(args):
+         allowed_local_media_path=args.allowed_local_media_path,
+     )
+ 
++    if args.custom_mm_prompts:
++        prompts = llm_prompts = get_custom_mm_prompts(args.num_prompts)
++    else:
++        # Use the tokenizer that vLLM actually initialized so prompt ids match
++        # the target model's configured vocabulary.
++        tokenizer = llm.get_tokenizer()
++        prompts = get_samples(args, tokenizer)
++        if args.enable_multimodal_chat:
++            llm_prompts = [p.prompt for p in prompts]
++        else:
++            # add_special_tokens is False to avoid adding bos twice
++            # when using chat templates
++            llm_prompts = [
++                {
++                    "prompt_token_ids": tokenizer.encode(
++                        prompt.prompt, add_special_tokens=False
++                    ),
++                    "multi_modal_data": prompt.multi_modal_data,
++                }
++                for prompt in prompts
++            ]
++
+     sampling_params = SamplingParams(temperature=args.temp, max_tokens=args.output_len)
+     if args.backend == "openai-chat":
+         outputs = llm.chat(llm_prompts, sampling_params=sampling_params)
+diff --git a/vllm/benchmarks/datasets.py b/vllm/benchmarks/datasets.py
+index 8304e8703..f0a476fa7 100644
+--- a/vllm/benchmarks/datasets.py
++++ b/vllm/benchmarks/datasets.py
+@@ -2546,13 +2546,31 @@ class HuggingFaceDataset(BenchmarkDataset):
+ 
+     def load_data(self) -> None:
+         """Load data from HuggingFace datasets."""
+-        self.data = load_dataset(
+-            self.dataset_path,
+-            name=self.dataset_subset,
+-            split=self.dataset_split,
+-            streaming=self.load_stream,
+-            trust_remote_code=self.trust_remote_code,
+-        )
++        load_kwargs = {
++            "name": self.dataset_subset,
++            "split": self.dataset_split,
++            "streaming": self.load_stream,
++        }
++        if self.trust_remote_code:
++            load_kwargs["trust_remote_code"] = True
++        try:
++            self.data = load_dataset(
++                self.dataset_path,
++                **load_kwargs,
++            )
++        except TypeError as exc:
++            if (
++                self.trust_remote_code
++                and "trust_remote_code" in str(exc)
++                and "unexpected keyword argument" in str(exc)
++            ):
++                load_kwargs.pop("trust_remote_code", None)
++                self.data = load_dataset(
++                    self.dataset_path,
++                    **load_kwargs,
++                )
++            else:
++                raise
+         if not getattr(self, "disable_shuffle", False):
+             self.data = self.data.shuffle(seed=self.random_seed)
+ 
+diff --git a/vllm/compilation/backends.py b/vllm/compilation/backends.py
+index e049ef345..279265609 100644
+--- a/vllm/compilation/backends.py
++++ b/vllm/compilation/backends.py
+@@ -547,7 +547,7 @@ def split_graph(
+         if node.op == "call_function" and node.target == operator.getitem:
+             # Assign this getitem to the same subgraph as its input
+             input_node = node.args[0]
+-            if input_node.op != "placeholder":
++            if isinstance(input_node, fx.Node) and input_node.op != "placeholder":
+                 assert input_node in node_to_subgraph_id
+                 node_to_subgraph_id[node] = node_to_subgraph_id[input_node]
+                 continue
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index a4a48888a..01561a21a 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -13,6 +13,7 @@ from vllm.config.model import ModelConfig
+ from vllm.config.parallel import ParallelConfig
+ from vllm.config.utils import config
+ from vllm.logger import init_logger
++import vllm.transformers_utils.configs.lolcats_eagle  # noqa: F401
+ from vllm.transformers_utils.config import get_hf_text_config
+ from vllm.utils.hashing import safe_hash
+ from vllm.utils.import_utils import LazyLoader, has_arctic_inference
+diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
+index c3e7edb7d..c172cfa65 100644
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -540,6 +540,22 @@ _SPECULATIVE_DECODING_MODELS = {
+     "ExtractHiddenStatesModel": ("extract_hidden_states", "ExtractHiddenStatesModel"),
+     "MiMoMTPModel": ("mimo_mtp", "MiMoMTP"),
+     "EagleLlamaForCausalLM": ("llama_eagle", "EagleLlamaForCausalLM"),
++    "EagleMistralForCausalLM": (
++        "lolcats_eagle",
++        "LolcatsEagleLlamaForCausalLM",
++    ),
++    "LolcatsEagleLlamaForCausalLM": (
++        "lolcats_eagle",
++        "LolcatsEagleLlamaForCausalLM",
++    ),
++    "LolcatsEagleMistralForCausalLM": (
++        "lolcats_eagle",
++        "LolcatsEagleLlamaForCausalLM",
++    ),
++    "LolcatsEagleQwen2ForCausalLM": (
++        "lolcats_eagle",
++        "LolcatsEagleQwen2ForCausalLM",
++    ),
+     "EagleLlama4ForCausalLM": ("llama4_eagle", "EagleLlama4ForCausalLM"),
+     "EagleMiniCPMForCausalLM": ("minicpm_eagle", "EagleMiniCPMForCausalLM"),
+     "Eagle3LlamaForCausalLM": ("llama_eagle3", "Eagle3LlamaForCausalLM"),
+diff --git a/vllm/transformers_utils/config.py b/vllm/transformers_utils/config.py
+index 6313d34a6..015c783b7 100644
+--- a/vllm/transformers_utils/config.py
++++ b/vllm/transformers_utils/config.py
+@@ -48,6 +48,10 @@ from .repo_utils import (
+     with_retry,
+ )
+ 
++# Eagerly import custom config modules that need Transformers AutoConfig side
++# effects before any downstream AutoConfig.from_pretrained(...) validation.
++import vllm.transformers_utils.configs.lolcats_eagle  # noqa: F401
++
+ try:
+     # Transformers v5
+     from transformers.configuration_utils import ALLOWED_ATTENTION_LAYER_TYPES
+@@ -103,6 +107,7 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = LazyConfigDict(
+     medusa="MedusaConfig",
+     midashenglm="MiDashengLMConfig",
+     eagle="EAGLEConfig",
++    lolcats_eagle="LolcatsEagleConfig",
+     speculators="SpeculatorsConfig",
+     nemotron="NemotronConfig",
+     olmo3="Olmo3Config",
+diff --git a/vllm/transformers_utils/configs/__init__.py b/vllm/transformers_utils/configs/__init__.py
+index 4364829d9..ec46ec994 100644
+--- a/vllm/transformers_utils/configs/__init__.py
++++ b/vllm/transformers_utils/configs/__init__.py
+@@ -41,6 +41,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
+     "RWConfig": "vllm.transformers_utils.configs.falcon",
+     "JAISConfig": "vllm.transformers_utils.configs.jais",
+     "Lfm2MoeConfig": "vllm.transformers_utils.configs.lfm2_moe",
++    "LolcatsEagleConfig": "vllm.transformers_utils.configs.lolcats_eagle",
+     "MedusaConfig": "vllm.transformers_utils.configs.medusa",
+     "MiDashengLMConfig": "vllm.transformers_utils.configs.midashenglm",
+     "MLPSpeculatorConfig": "vllm.transformers_utils.configs.mlp_speculator",
+@@ -97,6 +98,7 @@ __all__ = [
+     "RWConfig",
+     "JAISConfig",
+     "Lfm2MoeConfig",
++    "LolcatsEagleConfig",
+     "MedusaConfig",
+     "MiDashengLMConfig",
+     "MLPSpeculatorConfig",
+diff --git a/vllm/v1/sample/rejection_sampler.py b/vllm/v1/sample/rejection_sampler.py
+index d3e857345..abc3ba3ea 100644
+--- a/vllm/v1/sample/rejection_sampler.py
++++ b/vllm/v1/sample/rejection_sampler.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
++import sys
+ from collections.abc import Sequence
+ from dataclasses import replace
+ 
+@@ -25,6 +27,88 @@ GREEDY_TEMPERATURE: tl.constexpr = 0
+ # Maximum number of speculative draft tokens allowed per request in a single
+ # step. This value is chosen to be large enough to handle typical use cases.
+ MAX_SPEC_LEN = 128
++_SPEC_DEBUG_BATCHES_EMITTED = 0
++
++
++def _split_flat_token_ids(
++    flat_token_ids: torch.Tensor,
++    num_draft_tokens: list[int],
++) -> list[list[int]]:
++    flat_list = flat_token_ids.detach().cpu().tolist()
++    rows: list[list[int]] = []
++    start = 0
++    for num_tokens in num_draft_tokens:
++        end = start + num_tokens
++        rows.append([int(token) for token in flat_list[start:end]])
++        start = end
++    return rows
++
++
++def _count_prefix_matches(lhs: list[int], rhs: list[int]) -> int:
++    matches = 0
++    for left_token, right_token in zip(lhs, rhs):
++        if left_token != right_token:
++            break
++        matches += 1
++    return matches
++
++
++def _maybe_log_spec_debug(
++    *,
++    num_draft_tokens: list[int],
++    draft_token_ids: torch.Tensor,
++    verifier_top1_token_ids: torch.Tensor,
++    output_token_ids: torch.Tensor,
++) -> None:
++    global _SPEC_DEBUG_BATCHES_EMITTED
++
++    enabled = os.getenv("VLLM_DEBUG_SPEC_TOKENS", "").lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    )
++    if not enabled:
++        return
++
++    max_batches = int(os.getenv("VLLM_DEBUG_SPEC_TOKENS_MAX_BATCHES", "20"))
++    if max_batches >= 0 and _SPEC_DEBUG_BATCHES_EMITTED >= max_batches:
++        return
++
++    max_reqs = int(os.getenv("VLLM_DEBUG_SPEC_TOKENS_MAX_REQS", "4"))
++    draft_rows = _split_flat_token_ids(draft_token_ids, num_draft_tokens)
++    verifier_rows = _split_flat_token_ids(verifier_top1_token_ids, num_draft_tokens)
++    sampled_rows = output_token_ids.detach().cpu().tolist()
++
++    header = f"Spec debug batch={_SPEC_DEBUG_BATCHES_EMITTED}"
++    logger.warning(header)
++    print(header, file=sys.stderr, flush=True)
++    for req_idx, (draft_row, verifier_row, sampled_row) in enumerate(
++        zip(draft_rows, verifier_rows, sampled_rows, strict=False)
++    ):
++        if max_reqs >= 0 and req_idx >= max_reqs:
++            break
++        accepted_prefix = _count_prefix_matches(draft_row, verifier_row)
++        mismatch_pos = (
++            accepted_prefix if accepted_prefix < min(len(draft_row), len(verifier_row)) else -1
++        )
++        sampled_clean = [
++            int(token)
++            for token in sampled_row
++            if int(token) != int(PLACEHOLDER_TOKEN_ID)
++        ]
++        line = (
++            "spec_debug "
++            f"req={req_idx} "
++            f"accepted_prefix={accepted_prefix} "
++            f"mismatch_pos={mismatch_pos} "
++            f"draft={draft_row} "
++            f"verifier_top1={verifier_row} "
++            f"sampled={sampled_clean}"
++        )
++        logger.warning(line)
++        print(line, file=sys.stderr, flush=True)
++    _SPEC_DEBUG_BATCHES_EMITTED += 1
+ 
+ 
+ class RejectionSampler(nn.Module):
+@@ -401,6 +485,12 @@ def rejection_sample(
+             is_greedy,
+             max_spec_len,
+         )
++        _maybe_log_spec_debug(
++            num_draft_tokens=num_draft_tokens,
++            draft_token_ids=draft_token_ids,
++            verifier_top1_token_ids=target_argmax,
++            output_token_ids=output_token_ids,
++        )
+         if sampling_metadata.all_greedy:
+             return output_token_ids
+ 
+@@ -445,6 +535,12 @@ def rejection_sample(
+         vocab_size,
+         NO_DRAFT_PROBS=draft_probs is None,
+     )
++    _maybe_log_spec_debug(
++        num_draft_tokens=num_draft_tokens,
++        draft_token_ids=draft_token_ids,
++        verifier_top1_token_ids=target_logits.argmax(dim=-1),
++        output_token_ids=output_token_ids,
++    )
+     return output_token_ids
+ 
+ 
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index 81326b6d1..0c2efb849 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -4,6 +4,8 @@
+ import functools
+ import gc
+ import itertools
++import os
++import sys
+ import threading
+ import time
+ from collections import defaultdict
+@@ -209,6 +211,61 @@ if TYPE_CHECKING:
+     from vllm.v1.spec_decode.ngram_proposer import NgramProposer
+ 
+ logger = init_logger(__name__)
++_SPEC_DEBUG_GPU_BATCHES_EMITTED = 0
++
++
++def _maybe_log_spec_debug_gpu(
++    spec_decode_metadata: SpecDecodeMetadata,
++    sampled_token_ids: torch.Tensor,
++) -> None:
++    global _SPEC_DEBUG_GPU_BATCHES_EMITTED
++
++    enabled = os.getenv("VLLM_DEBUG_SPEC_TOKENS", "").lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    )
++    if not enabled:
++        return
++
++    max_batches = int(os.getenv("VLLM_DEBUG_SPEC_TOKENS_MAX_BATCHES", "20"))
++    if max_batches >= 0 and _SPEC_DEBUG_GPU_BATCHES_EMITTED >= max_batches:
++        return
++
++    max_reqs = int(os.getenv("VLLM_DEBUG_SPEC_TOKENS_MAX_REQS", "4"))
++    draft_flat = spec_decode_metadata.draft_token_ids.detach().cpu().tolist()
++    sampled_rows = sampled_token_ids.detach().cpu().tolist()
++
++    header = f"Spec debug gpu batch={_SPEC_DEBUG_GPU_BATCHES_EMITTED}"
++    logger.warning(header)
++    print(header, file=sys.stderr, flush=True)
++
++    offset = 0
++    for req_idx, num_draft in enumerate(spec_decode_metadata.num_draft_tokens):
++        if max_reqs >= 0 and req_idx >= max_reqs:
++            break
++        draft_row = [int(token) for token in draft_flat[offset : offset + num_draft]]
++        offset += num_draft
++        sampled_row = [int(token) for token in sampled_rows[req_idx] if int(token) >= 0]
++        accepted_prefix = 0
++        for draft_token, sampled_token in zip(draft_row, sampled_row):
++            if draft_token != sampled_token:
++                break
++            accepted_prefix += 1
++        mismatch_pos = accepted_prefix if accepted_prefix < len(draft_row) else -1
++        line = (
++            "spec_debug_gpu "
++            f"req={req_idx} "
++            f"accepted_prefix={accepted_prefix} "
++            f"mismatch_pos={mismatch_pos} "
++            f"draft={draft_row} "
++            f"sampled={sampled_row}"
++        )
++        logger.warning(line)
++        print(line, file=sys.stderr, flush=True)
++
++    _SPEC_DEBUG_GPU_BATCHES_EMITTED += 1
+ 
+ AttnMetadataDict: TypeAlias = dict[str, AttentionMetadata]
+ # list when ubatching is enabled
+@@ -3123,6 +3180,10 @@ class GPUModelRunner(
+             logits,
+             sampling_metadata,
+         )
++        _maybe_log_spec_debug_gpu(
++            spec_decode_metadata,
++            sampler_output.sampled_token_ids,
++        )
+         return sampler_output
+ 
+     def _bookkeeping_sync(
+@@ -3291,6 +3352,22 @@ class GPUModelRunner(
+         Returns:
+             Model output tensor
+         """
++        if self.speculative_config is not None and input_ids is not None:
++            vocab_size = self.input_batch.vocab_size
++            min_token, max_token = torch.aminmax(input_ids)
++            min_token = int(min_token.item())
++            max_token = int(max_token.item())
++            if min_token < 0 or max_token >= vocab_size:
++                raise ValueError(
++                    "Target model received invalid input token ids during "
++                    "speculative decoding: "
++                    f"min={min_token}, max={max_token}, vocab_size={vocab_size}, "
++                    f"shape={tuple(input_ids.shape)}, "
++                    f"async_scheduling={self.use_async_scheduling}. "
++                    "This usually means the prompt tokenizer does not match the "
++                    "loaded model, or the drafter produced ids outside the "
++                    "target model vocabulary."
++                )
+         return self.model(
+             input_ids=input_ids,
+             positions=positions,
+@@ -4248,6 +4325,38 @@ class GPUModelRunner(
+         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+         spec_config = self.speculative_config
+         assert spec_config is not None
++
++        def _validate_draft_token_ids(
++            draft_token_ids: list[list[int]] | torch.Tensor,
++        ) -> None:
++            vocab_size = self.input_batch.vocab_size
++            if isinstance(draft_token_ids, torch.Tensor):
++                if draft_token_ids.numel() == 0:
++                    return
++                min_token = int(draft_token_ids.min().item())
++                max_token = int(draft_token_ids.max().item())
++                if min_token < 0 or max_token >= vocab_size:
++                    raise ValueError(
++                        "Drafter returned invalid token ids: "
++                        f"min={min_token}, max={max_token}, vocab_size={vocab_size}, "
++                        f"shape={tuple(draft_token_ids.shape)}, "
++                        f"async_scheduling={self.use_async_scheduling}"
++                    )
++                return
++
++            flat_tokens = [token for row in draft_token_ids for token in row]
++            if not flat_tokens:
++                return
++            min_token = min(flat_tokens)
++            max_token = max(flat_tokens)
++            if min_token < 0 or max_token >= vocab_size:
++                raise ValueError(
++                    "Drafter returned invalid token ids: "
++                    f"min={min_token}, max={max_token}, vocab_size={vocab_size}, "
++                    f"num_rows={len(draft_token_ids)}, "
++                    f"async_scheduling={self.use_async_scheduling}"
++                )
++
+         if spec_config.method == "ngram":
+             from vllm.v1.spec_decode.ngram_proposer import NgramProposer
+ 
+@@ -4471,6 +4580,7 @@ class GPUModelRunner(
+                 slot_mappings=slot_mappings,
+             )
+ 
++        _validate_draft_token_ids(draft_token_ids)
+         return draft_token_ids
+ 
+     def update_config(self, overrides: dict[str, Any]) -> None:
