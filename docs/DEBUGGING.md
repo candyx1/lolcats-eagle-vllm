@@ -104,6 +104,16 @@ P(token 3 accepted | previous accepted)
 ...
 ```
 
+The current SCROLLS/ROUGE pilot result should not be used as a proxy for speculative acceptance:
+
+```text
+scrolls_score = 37.6414
+ROUGE-1 / ROUGE-2 = 49.2643 / 28.2364
+num_predicted = 11
+```
+
+These numbers only show that one LoLCATs target/verifier configuration can complete a small generation-quality sanity check. Acceptance rate and router hit rate require separate drafter/verifier logging.
+
 ## 6. Performance Debugging
 
 Correct speculative decoding can still be slower.

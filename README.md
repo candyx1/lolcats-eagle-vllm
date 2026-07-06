@@ -72,6 +72,27 @@ The implementation adds checks for:
 - proposal and target input shape inconsistencies;
 - CUDA device-side assertions caused by invalid embedding indices.
 
+## Current Pilot Result
+
+The latest LoLCATs-side pilot run uses a Mistral-7B base model with LoLCATs linear/window attention, attention distillation, LoRA finetuning, and a runtime hybrid/window configuration.
+
+On a small SCROLLS/ROUGE sanity check, the run produced:
+
+| Metric | Value |
+|---|---:|
+| `scrolls_score` / ROUGE geometric mean | 37.6414 |
+| ROUGE-1 | 49.2643 |
+| ROUGE-2 | 28.2364 |
+| ROUGE-L | 38.3405 |
+| ROUGE-Lsum | 47.4058 |
+| Number of predicted examples | 11 |
+
+This result shows that the current LoLCATs target/verifier path can complete distillation, LoRA finetuning, generation, and task-level scoring without obvious quality collapse on the pilot sample.
+
+It should not be read as a final performance claim. The sample size is small, and the vLLM/EAGLE composition still requires larger evaluation, acceptance-rate analysis, and latency measurements before any end-to-end speedup claim.
+
+The vLLM/EAGLE side of the repository tracks the complementary integration work: hidden-state dataset export, EAGLE-style drafter training, custom model registration, speculative-token debugging, and invalid-token/CUDA assertion diagnostics.
+
 ## Repository Design
 
 This repository intentionally does not copy the entire LoLCATs or vLLM codebases.
@@ -225,6 +246,8 @@ A valid comparison should include:
 | LoLCATs target only | attention-side gain |
 | Standard target + EAGLE | speculative gain |
 | LoLCATs target + EAGLE | compositional gain |
+
+The current reported SCROLLS/ROUGE numbers are a LoLCATs-target pilot sanity check, not the final four-way latency comparison above.
 
 Report at least:
 

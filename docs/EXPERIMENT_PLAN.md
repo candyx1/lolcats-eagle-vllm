@@ -13,6 +13,31 @@ Determine whether LoLCATs target acceleration and EAGLE speculative decoding pro
 | C | standard attention | EAGLE | isolate speculative gain |
 | D | LoLCATs attention | EAGLE | measure composition |
 
+## 2.1 Current Pilot Result
+
+A LoLCATs-target sanity check has been completed before the full four-way latency comparison.
+
+Configuration:
+
+- base model: Mistral-7B;
+- target attention: LoLCATs linear/window attention;
+- training path: attention distillation followed by LoRA finetuning;
+- runtime mode: hybrid/window configuration;
+- evaluation: small SCROLLS/ROUGE generation run.
+
+Observed pilot metrics:
+
+| Metric | Value |
+|---|---:|
+| `scrolls_score` / ROUGE geometric mean | 37.6414 |
+| ROUGE-1 | 49.2643 |
+| ROUGE-2 | 28.2364 |
+| ROUGE-L | 38.3405 |
+| ROUGE-Lsum | 47.4058 |
+| Number of predicted examples | 11 |
+
+Interpretation: this supports the engineering claim that the LoLCATs target/verifier path can complete distillation, LoRA finetuning, generation, and scoring without an obvious pilot-sample quality collapse. It does not establish router hit rate, EAGLE acceptance quality, or end-to-end speedup.
+
 ## 3. Controlled Variables
 
 Hold constant:
@@ -88,6 +113,13 @@ Use a matrix of:
 - target hidden state before versus after final normalization;
 - online versus exported hidden-state equivalence;
 - LoLCATs target with a standard drafter versus a LoLCATs-aware drafter.
+
+### Pilot-to-Full-Evaluation Follow-up
+
+- increase the SCROLLS/ROUGE sample count beyond the current 11-example sanity check;
+- run fixed LoLCATs action baselines such as small window, large window, linear, and hybrid;
+- run oracle action sweeps and report hit rate plus regret if a router is evaluated;
+- keep the pilot result separate from final vLLM/EAGLE latency claims.
 
 ## 7. Reporting Template
 
