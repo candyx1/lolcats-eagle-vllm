@@ -28,7 +28,7 @@ import torch.nn as nn
 from transformers import MistralModel, MistralForCausalLM
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
-from .modeling_llama import LolcatsLlamaModel
+from .modeling_llama import LolcatsLlamaModel, ensure_llama_compat_config, _get_input_sequence_length
 from .convert_model import get_attention_cache
 
 
@@ -47,6 +47,7 @@ class LolcatsMistralForCausalLM(MistralForCausalLM):
     """
     def __init__(self, config):
         # Adapt config to LlamaConfig
+        ensure_llama_compat_config(config)
         if getattr(config, 'attention_bias', None) is None:
             config.attention_bias = False
         if getattr(config, 'rope_scaling', None) is None:
@@ -121,7 +122,8 @@ class LooooolcatsMistralForCausalLM(LolcatsMistralForCausalLM):
             attention_type = getattr(self.model.layers[0].self_attn, 'attention_type', None)
             past_key_values = get_attention_cache(attention_type)
 
-        if input_ids.shape[-1] == 1 and not self.training:
+        input_sequence_length = _get_input_sequence_length(input_ids, inputs_embeds)
+        if input_sequence_length == 1 and not self.training:
             return super().forward(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -145,6 +147,8 @@ class LooooolcatsMistralForCausalLM(LolcatsMistralForCausalLM):
             for idx in range(len(self.model.layers)):
                 self.model.layers[idx].self_attn.state_grad_enabled = self.training
 
+            if input_ids is None:
+                raise ValueError("Chunked generation requires input_ids; inputs_embeds-only generation is not supported here.")
             input_ids = torch.split(input_ids, self.state_chunk_len, dim=-1)
             if position_ids is not None:
                 position_ids = torch.split(position_ids, self.state_chunk_len, dim=-1)

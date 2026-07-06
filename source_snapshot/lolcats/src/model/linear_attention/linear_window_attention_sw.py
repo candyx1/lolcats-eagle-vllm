@@ -137,7 +137,8 @@ class LolcatsSlidingWindowAttention(LolcatsLinearAttention):
         """
         b, l, _ = hidden_states.size()
         q, k, v, kv_seq_len = self.process_qkv(hidden_states, attention_mask, 
-                                               position_ids, past_key_value)
+                                               position_ids, past_key_value,
+                                               kwargs.get("position_embeddings"))
         f_q, f_k = self.feature_map_q(q), self.feature_map_k(k)  # Have to do after repeat for grouped-query attn if we use same fmap
 
         if self.train_attention:
@@ -214,7 +215,7 @@ class LolcatsSlidingWindowAttention(LolcatsLinearAttention):
             # Concatenate heads and apply output projection
             y_true = y_true.transpose(1, 2).contiguous().view(b, l, self.hidden_size)
             y_true = self.o_proj(y_true)
-        return y_true, attn_weights, past_key_value
+        return self._format_attention_output(y_true, attn_weights, past_key_value)
 '''
 
 
@@ -392,7 +393,8 @@ class LolcatsSlidingWindowAttention(LolcatsLinearAttention):
 
         # -------- 2. QKV / feature map --------
         q, k, v, kv_seq_len = self.process_qkv(
-            hidden_states, attention_mask, position_ids, past_key_value
+            hidden_states, attention_mask, position_ids, past_key_value,
+            kwargs.get("position_embeddings")
         )
         f_q, f_k = self.feature_map_q(q), self.feature_map_k(k)
 
@@ -487,7 +489,7 @@ class LolcatsSlidingWindowAttention(LolcatsLinearAttention):
             y_true = y_true.transpose(1, 2).contiguous().view(b, l, self.hidden_size)
             y_true = self.o_proj(y_true)
 
-        return y_true, attn_weights, past_key_value
+        return self._format_attention_output(y_true, attn_weights, past_key_value)
 
 
 class LinearAttentionSlidingWindowCache(LinearAttentionState):

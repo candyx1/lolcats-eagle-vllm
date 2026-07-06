@@ -2,11 +2,13 @@
 Linear attention classes
 """
 from .flashattn import chunked_exact_attention
-from typing import List, Tuple, Optional
+from typing import Any, List, Tuple, Optional
 import copy
+import inspect
 import torch
 import torch.nn as nn
 from omegaconf import OmegaConf, DictConfig
+from functools import lru_cache
 
 from transformers.cache_utils import Cache  # starting at Transformers v4.36
 
@@ -19,6 +21,67 @@ except ImportError:
 from src.model.feature_map import init_feature_map, init_learned_kernel
 from src.model.rotary import get_rotary_embeddings, apply_rotary_pos_emb
 from .utils import repeat_kv
+
+
+_MISSING = object()
+
+
+def _transformers_version_tuple():
+    try:
+        import transformers
+    except ImportError:
+        return (0,)
+    version = transformers.__version__.split("+", 1)[0]
+    parts = []
+    for part in version.split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+@lru_cache(maxsize=1)
+def _decoder_layer_expects_two_attention_outputs():
+    # Transformers 4.57+ LlamaDecoderLayer unpacks self_attn as
+    # `hidden_states, _ = self.self_attn(...)`; older versions expect a
+    # third present/past cache item.
+    try:
+        from transformers.models.llama.modeling_llama import LlamaDecoderLayer
+        source = inspect.getsource(LlamaDecoderLayer.forward)
+        if "hidden_states, _ = self.self_attn" in source:
+            return True
+        if "self_attn_weights, present_key_value" in source:
+            return False
+    except (ImportError, OSError, TypeError):
+        pass
+    return _transformers_version_tuple() >= (4, 57)
+
+
+def _config_to_dict(config):
+    if config is None:
+        return {}
+    if isinstance(config, dict):
+        return config
+    if hasattr(config, 'to_dict'):
+        return config.to_dict()
+    return {k: v for k, v in vars(config).items() if not k.startswith('_')}
+
+
+def _config_get(config: dict, *keys: str, default=_MISSING):
+    for key in keys:
+        if key in config and config[key] is not None:
+            return config[key]
+    if default is not _MISSING:
+        return default
+    raise AttributeError(f"Missing attention config value for {keys}")
+
+
+def _attn_attr(base_attn: nn.Module, config: dict, attr: str, *config_keys: str, default=_MISSING):
+    value = getattr(base_attn, attr, _MISSING)
+    if value is not _MISSING and value is not None:
+        return value
+    return _config_get(config, *(config_keys or (attr,)), default=default)
 
 
 # -------------------
@@ -199,13 +262,11 @@ class LolcatsLinearAttention(nn.Module):
                  rank: Optional[int] = 0,
                  **kwargs: any) -> None:
         super().__init__()
-        self.base_config = getattr(base_attn, 'config', None)
-        if self.base_config is not None:
-            self.base_config = self.base_config.to_dict()
+        self.base_config = _config_to_dict(getattr(base_attn, 'config', None))
         self.attention_type = attention_type
         self.mask_value = mask_value
         self.eps = eps
-        self.layer_idx = (layer_idx if layer_idx is not None else base_attn.layer_idx)
+        self.layer_idx = (layer_idx if layer_idx is not None else getattr(base_attn, 'layer_idx', None))
         self.max_layer_idx = max_layer_idx
         self.tie_qk_kernels = tie_qk_kernels
         self.train_attention = train_attention
@@ -231,7 +292,7 @@ class LolcatsLinearAttention(nn.Module):
         
         self.rotary_emb = None
         if self.base_config is not None and self.rotary_config is None:
-            self.rotary_emb = base_attn.rotary_emb
+            self.rotary_emb = getattr(base_attn, 'rotary_emb', None)
 
         self.init_weights_(base_attn, remove_base_attn)
         self.init_feature_map_(feature_map, feature_map_kwargs,
@@ -246,9 +307,11 @@ class LolcatsLinearAttention(nn.Module):
         Initialize MLP-based feature map
         """
         self.fmap_gqa = False  # Turn True if specified below
+        feature_map_kwargs = feature_map_kwargs or {}
+        mlp_learned_kernel = None
         if learned_kernel is not None:
             # Ensure dict
-            learned_kernel_kwargs = {k: v for k, v in learned_kernel_kwargs.items()}
+            learned_kernel_kwargs = {k: v for k, v in (learned_kernel_kwargs or {}).items()}
             learned_kernel_kwargs['num_heads'] = self.num_heads
             learned_kernel_kwargs['head_dim']  = self.head_dim
             learned_kernel_kwargs['dtype']     = self.q_proj.weight.dtype
@@ -270,31 +333,52 @@ class LolcatsLinearAttention(nn.Module):
         from original softmax attention layer (base_attn)
         """
         # Make other attributes accessible
-        self.attention_dropout = 0  # We don't use dropout
-        self.hidden_size = base_attn.hidden_size
-        self.num_heads = base_attn.num_heads
-        self.head_dim = base_attn.head_dim
-        self.num_key_value_heads = base_attn.num_key_value_heads
-        self.num_key_value_groups = base_attn.num_key_value_groups
+        config = self.base_config
+        self.attention_dropout = _attn_attr(
+            base_attn, config, 'attention_dropout', default=0
+        )
+        self.hidden_size = _attn_attr(
+            base_attn, config, 'hidden_size',
+            default=getattr(base_attn.q_proj, 'out_features', None),
+        )
+        self.num_heads = _attn_attr(
+            base_attn, config, 'num_heads', 'num_attention_heads',
+        )
+        self.head_dim = _attn_attr(
+            base_attn, config, 'head_dim',
+            default=(self.hidden_size // self.num_heads),
+        )
+        self.num_key_value_heads = _attn_attr(
+            base_attn, config, 'num_key_value_heads',
+            default=self.num_heads,
+        )
+        self.num_key_value_groups = _attn_attr(
+            base_attn, config, 'num_key_value_groups',
+            default=(self.num_heads // self.num_key_value_heads),
+        )
 
         self.q_shape = [self.num_heads, self.head_dim]
         self.k_shape = [self.num_key_value_heads, self.head_dim]
         self.v_shape = [self.num_key_value_heads, self.head_dim]
         device = base_attn.q_proj.weight.device
         # Rotary embeddings
+        base_rotary_emb = getattr(base_attn, 'rotary_emb', None)
         if self.rotary_emb is None:
-            self.max_position_embeddings = base_attn.max_position_embeddings
-            scaling_factor = getattr(base_attn.rotary_emb, 'scaling_factor', 1.)
-            if self.rotary_config is None:
+            if self.rotary_config is None and base_rotary_emb is not None:
+                self.max_position_embeddings = _attn_attr(
+                    base_attn, config, 'max_position_embeddings',
+                    default=_config_get(config, 'max_position_embeddings', default=None),
+                )
+                scaling_factor = getattr(base_rotary_emb, 'scaling_factor', 1.)
                 self.rotary_emb = get_rotary_embeddings(
                     rope_scaling_type=None,
                     head_dim=self.head_dim,
                     max_position_embeddings=self.max_position_embeddings,  # base_attn.rotary_emb.max_position_embeddings,
-                    rope_theta=base_attn.rotary_emb.base,
+                    rope_theta=base_rotary_emb.base,
                     rope_scaling_factor=scaling_factor,  # base_attn.rotary_emb.scaling_factor,
                     device=device,
                 )
-            else:
+            elif self.rotary_config is not None:
                 if 'device' not in self.rotary_config:
                     self.rotary_config['device'] = device
                 self.rotary_emb = get_rotary_embeddings(**self.rotary_config)
@@ -314,11 +398,22 @@ class LolcatsLinearAttention(nn.Module):
         else:
             self.base_attn = base_attn  # For some training runs helpful to just call
 
+    def _format_attention_output(
+        self,
+        hidden_states: torch.Tensor,
+        attn_weights: Optional[torch.Tensor] = None,
+        past_key_value: Optional[Tuple[torch.Tensor]] = None,
+    ):
+        if _decoder_layer_expects_two_attention_outputs():
+            return hidden_states, attn_weights
+        return hidden_states, attn_weights, past_key_value
+
     def process_qkv(self,
                     hidden_states: torch.Tensor,
                     attention_mask: Optional[torch.Tensor] = None,
                     position_ids: Optional[torch.LongTensor] = None,
-                    past_key_value: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None,):  # "legacy" cache approach
+                    past_key_value: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None,
+                    position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,):  # "legacy" cache approach
         """
         Compute queries, keys, and values
         """
@@ -343,12 +438,21 @@ class LolcatsLinearAttention(nn.Module):
         # Apply rotary embeddings and repeat for GQA
         if position_ids is not None and kv_seq_len <= position_ids[0, -1]:
             kv_seq_len = position_ids[0, -1] + 1  # hack for adjusting position ids
-        try: # As in Transformers v4.36
-            cos, sin = self.rotary_emb(k, seq_len=kv_seq_len)
-            q, k = apply_rotary_pos_emb(q, k, cos, sin, position_ids)
-        except TypeError:  # As in Transformers v4.39+
-            cos, sin = self.rotary_emb(v, position_ids)
-            q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+            q, k = apply_rotary_pos_emb(q, k, cos.to(q.device), sin.to(q.device))
+        elif self.rotary_emb is not None:
+            try: # As in Transformers v4.36
+                cos, sin = self.rotary_emb(k, seq_len=kv_seq_len)
+                q, k = apply_rotary_pos_emb(q, k, cos, sin, position_ids)
+            except TypeError:  # As in Transformers v4.39+
+                cos, sin = self.rotary_emb(v, position_ids)
+                q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        else:
+            raise AttributeError(
+                "No rotary embeddings available. Pass position_embeddings from the "
+                "decoder layer or use a base attention module with rotary_emb."
+            )
 
         k = repeat_kv(k, self.num_key_value_groups)
         v = repeat_kv(v, self.num_key_value_groups)
@@ -368,8 +472,13 @@ class LolcatsLinearAttention(nn.Module):
         - Consistent with HuggingFace Transformers for easy use with their pretrained models
         """
         b, l, _ = hidden_states.size()
-        q, k, v, kv_seq_len = self.process_qkv(hidden_states, attention_mask, 
-                                               position_ids, past_key_value)
+        q, k, v, kv_seq_len = self.process_qkv(
+            hidden_states,
+            attention_mask,
+            position_ids,
+            past_key_value,
+            kwargs.get("position_embeddings"),
+        )
         if self.base_inference:
             with torch.no_grad():
                 # 1. Compute "ground-truth" attention output and weights
@@ -438,7 +547,7 @@ class LolcatsLinearAttention(nn.Module):
             y_true = self.o_proj(y_true)
             attn_weights = None
 
-        return y_true, attn_weights, past_key_value
+        return self._format_attention_output(y_true, attn_weights, past_key_value)
 
 
 class LinearAttentionState(Cache):
@@ -453,6 +562,31 @@ class LinearAttentionState(Cache):
         self._seen_tokens_by_layer: List[int] = []
         self.kv_states: List[torch.Tensor] = []
         self.k_states:  List[torch.Tensor] = []
+        # Transformers 4.5x Cache exposes a `layers` list and queries
+        # properties such as `is_compileable` during generation. LoLCATs
+        # uses custom recurrent states instead of HF cache layers, so keep
+        # this empty and explicitly opt out of compileable/static-cache paths.
+        self.layers: List[Any] = []
+
+    @property
+    def seen_tokens(self) -> int:
+        return self._seen_tokens
+
+    @property
+    def is_compileable(self) -> bool:
+        return False
+
+    @property
+    def is_sliding(self) -> bool:
+        return False
+
+    def __len__(self) -> int:
+        return max(
+            len(self.k_states),
+            len(self.kv_states),
+            len(self._seen_tokens_by_layer),
+            len(getattr(self, 'k_cache', [])),
+        )
 
     def get_seq_length(self, layer_idx: Optional[int] = 0) -> int:
         """
@@ -510,9 +644,17 @@ class LinearAttentionState(Cache):
         """Hack, but just return self"""
         return self
 
+    @classmethod
+    def from_legacy_cache(cls, past_key_values=None):
+        if isinstance(past_key_values, cls):
+            return past_key_values
+        return cls()
+
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """
         Reorders the cache for beam search, given the selected beam indices.
         -> Copied from transformers/src/transformers/cache_utils.py
         """
-        raise NotImplementedError('Reordering cache not implemented for LinearAttentionState')
+        if beam_idx is None or beam_idx.numel() <= 1:
+            return
+        raise NotImplementedError('Beam-search cache reordering is not implemented for LinearAttentionState')

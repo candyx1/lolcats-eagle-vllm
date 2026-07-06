@@ -48,7 +48,8 @@ class LolcatsWindowAttentionTKGen(LolcatsTKWindowLongAttention):
         assert use_cache is True, "use_cache must be True for generation"
         past_key_value.window_size = self.decode_window_size
         q, k, v, kv_seq_len = self.process_qkv(hidden_states, attention_mask, 
-                                               position_ids, past_key_value)
+                                               position_ids, past_key_value,
+                                               kwargs.get("position_embeddings"))
         if q.shape[2] == 1 and kv_seq_len > 1:  # Generating after prefill
             f_q = self.feature_map_q(q)
             _kv = past_key_value.update_for_decoding(k, v, self.layer_idx,
@@ -101,7 +102,7 @@ class LolcatsWindowAttentionTKGen(LolcatsTKWindowLongAttention):
         # Concatenate heads and apply output projection
         y_true = self.y_true.transpose(1, 2).contiguous().view(b, l, self.hidden_size)
         y_true = self.o_proj(y_true)
-        return y_true, None, past_key_value
+        return self._format_attention_output(y_true, None, past_key_value)
 
 
 class LinearAttentionTKWindowGenerationCache(LinearAttentionState):

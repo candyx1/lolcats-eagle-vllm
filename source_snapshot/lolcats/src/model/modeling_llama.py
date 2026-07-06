@@ -22,14 +22,21 @@ Thin wrappers and replacement classes for LlamaForCausalLM
 """
 from typing import Optional, Tuple, List, Union
 
+import inspect
 import warnings
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from transformers.models.llama.modeling_llama import (
-    LlamaModel, LlamaForCausalLM, LLAMA_INPUTS_DOCSTRING,
-)
+try:
+    from transformers.models.llama.modeling_llama import (
+        LlamaModel, LlamaForCausalLM, LLAMA_INPUTS_DOCSTRING,
+    )
+except ImportError:
+    from transformers.models.llama.modeling_llama import (
+        LlamaModel, LlamaForCausalLM,
+    )
+    LLAMA_INPUTS_DOCSTRING = ""
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.utils import (
@@ -40,6 +47,169 @@ from .convert_model import get_attention_cache
 
 logger = logging.get_logger(__name__)
 
+
+def ensure_llama_compat_config(config):
+    if getattr(config, 'head_dim', None) is None:
+        config.head_dim = config.hidden_size // config.num_attention_heads
+    return config
+
+
+def _get_past_seen_tokens(past_key_values):
+    if past_key_values is None:
+        return 0
+    try:
+        return past_key_values.get_seq_length()
+    except TypeError:
+        return past_key_values.get_seq_length(0)
+    except AttributeError:
+        try:
+            return past_key_values[0][0].shape[-2]
+        except (IndexError, TypeError, AttributeError):
+            return 0
+
+
+def _get_input_sequence_length(input_ids, inputs_embeds):
+    if input_ids is not None:
+        return input_ids.shape[-1]
+    if inputs_embeds is not None:
+        return inputs_embeds.shape[-2]
+    return 0
+
+
+def _build_4d_causal_mask(attention_mask, inputs_embeds, cache_position, past_key_values):
+    """
+    Fallback for newer Transformers versions where model-specific
+    _update_causal_mask helpers are not available on the model class.
+    """
+    batch_size, sequence_length = inputs_embeds.shape[:2]
+    dtype, device = inputs_embeds.dtype, inputs_embeds.device
+    past_seen_tokens = _get_past_seen_tokens(past_key_values)
+
+    if attention_mask is not None and attention_mask.dim() == 4:
+        return attention_mask
+
+    target_length = past_seen_tokens + sequence_length
+    if attention_mask is not None:
+        target_length = max(target_length, attention_mask.shape[-1])
+    if cache_position is not None and cache_position.numel() > 0:
+        target_length = max(target_length, int(cache_position[-1].item()) + 1)
+
+    min_dtype = torch.finfo(dtype).min
+    mask = torch.full(
+        (sequence_length, target_length),
+        fill_value=min_dtype,
+        dtype=dtype,
+        device=device,
+    )
+    mask_cond = torch.arange(target_length, device=device)
+    if cache_position is None:
+        cache_position = torch.arange(
+            past_seen_tokens,
+            past_seen_tokens + sequence_length,
+            device=device,
+        )
+    mask *= mask_cond.unsqueeze(0) > cache_position.reshape(-1, 1)
+    mask = mask[None, None, :, :].expand(batch_size, 1, -1, -1)
+
+    if attention_mask is not None and attention_mask.dim() == 2:
+        mask = mask.clone()
+        mask_length = attention_mask.shape[-1]
+        padding_mask = mask[:, :, :, :mask_length] + attention_mask[:, None, None, :].to(device)
+        padding_mask = padding_mask == 0
+        mask[:, :, :, :mask_length] = mask[:, :, :, :mask_length].masked_fill(padding_mask, min_dtype)
+
+    return mask
+
+
+def _update_causal_mask_compat(model, attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions):
+    update_causal_mask = getattr(model, "_update_causal_mask", None)
+    if update_causal_mask is not None:
+        try:
+            return update_causal_mask(
+                attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions
+            )
+        except TypeError:
+            pass
+    return _build_4d_causal_mask(attention_mask, inputs_embeds, cache_position, past_key_values)
+
+
+def _self_attn_forward_compat(
+    self_attn,
+    hidden_states,
+    attention_mask,
+    position_ids,
+    past_key_values,
+    output_attentions,
+    use_cache,
+    cache_position,
+    position_embeddings,
+):
+    kwargs = {
+        "attention_mask": attention_mask,
+        "position_ids": position_ids,
+        "output_attentions": output_attentions,
+        "use_cache": use_cache,
+        "cache_position": cache_position,
+        "position_embeddings": position_embeddings,
+    }
+    try:
+        params = inspect.signature(self_attn.forward).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "past_key_values" in params:
+        kwargs["past_key_values"] = past_key_values
+    else:
+        kwargs["past_key_value"] = past_key_values
+    kwargs = {k: v for k, v in kwargs.items() if v is not None or k in {"output_attentions", "use_cache"}}
+
+    outputs = self_attn(hidden_states, **kwargs)
+    if not isinstance(outputs, tuple):
+        return outputs, None, None
+    if len(outputs) == 2:
+        return outputs[0], outputs[1], None
+    return outputs[0], outputs[1], outputs[2]
+
+
+def _decoder_layer_forward_compat(
+    decoder_layer,
+    hidden_states,
+    attention_mask,
+    position_ids,
+    past_key_values,
+    output_attentions,
+    use_cache,
+    cache_position,
+    position_embeddings,
+):
+    residual = hidden_states
+    hidden_states = decoder_layer.input_layernorm(hidden_states)
+
+    hidden_states, self_attn_weights, present_key_value = _self_attn_forward_compat(
+        decoder_layer.self_attn,
+        hidden_states,
+        attention_mask,
+        position_ids,
+        past_key_values,
+        output_attentions,
+        use_cache,
+        cache_position,
+        position_embeddings,
+    )
+    hidden_states = residual + hidden_states
+
+    residual = hidden_states
+    hidden_states = decoder_layer.post_attention_layernorm(hidden_states)
+    hidden_states = decoder_layer.mlp(hidden_states)
+    hidden_states = residual + hidden_states
+
+    outputs = (hidden_states,)
+    if output_attentions:
+        outputs += (self_attn_weights,)
+    if use_cache:
+        outputs += (present_key_value if present_key_value is not None else past_key_values,)
+    return outputs
+
+
 # Modified from transformers.models.llama.modeling_llama.LlamaModel (v4.43)
 class LolcatsLlamaModel(LlamaModel):
     """
@@ -49,6 +219,8 @@ class LolcatsLlamaModel(LlamaModel):
     -> Only difference is using KV state for past_key_values instead of cache
     """
     def __init__(self, *args: any, **kwargs: any):
+        if args:
+            ensure_llama_compat_config(args[0])
         super().__init__(*args, **kwargs)
         self.layerwise_cpu = False
 
@@ -88,10 +260,9 @@ class LolcatsLlamaModel(LlamaModel):
             )
             use_cache = False
 
-        batch_size, seq_length = input_ids.shape
-
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+        batch_size, seq_length = inputs_embeds.shape[:2]
 
         return_legacy_cache = False   
         if use_cache:
@@ -109,8 +280,8 @@ class LolcatsLlamaModel(LlamaModel):
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
 
-        causal_mask = self._update_causal_mask(
-            attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions
+        causal_mask = _update_causal_mask_compat(
+            self, attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions
         )
         hidden_states = inputs_embeds
         #print("checking------------------")
@@ -133,7 +304,8 @@ class LolcatsLlamaModel(LlamaModel):
 
             if self.gradient_checkpointing and self.training:
                 layer_outputs = self._gradient_checkpointing_func(
-                    decoder_layer.__call__,
+                    _decoder_layer_forward_compat,
+                    decoder_layer,
                     hidden_states,
                     causal_mask,
                     position_ids,
@@ -144,15 +316,16 @@ class LolcatsLlamaModel(LlamaModel):
                     position_embeddings,
                 )
             else:
-                layer_outputs = decoder_layer(
+                layer_outputs = _decoder_layer_forward_compat(
+                    decoder_layer,
                     hidden_states,
-                    attention_mask=causal_mask,
-                    position_ids=position_ids,
-                    past_key_value=past_key_values,
-                    output_attentions=output_attentions,
-                    use_cache=use_cache,
-                    cache_position=cache_position,
-                    position_embeddings=position_embeddings,
+                    causal_mask,
+                    position_ids,
+                    past_key_values,
+                    output_attentions,
+                    use_cache,
+                    cache_position,
+                    position_embeddings,
                 )
 
             hidden_states = layer_outputs[0]
@@ -182,7 +355,8 @@ class LolcatsLlamaModel(LlamaModel):
 
             if self.gradient_checkpointing and self.training:
                 layer_outputs = self._gradient_checkpointing_func(
-                    decoder_layer.__call__,
+                    _decoder_layer_forward_compat,
+                    decoder_layer,
                     hidden_states,
                     causal_mask,
                     position_ids,
@@ -193,15 +367,16 @@ class LolcatsLlamaModel(LlamaModel):
                     position_embeddings,
                 )
             else:
-                layer_outputs = decoder_layer(
+                layer_outputs = _decoder_layer_forward_compat(
+                    decoder_layer,
                     hidden_states,
-                    attention_mask=causal_mask,
-                    position_ids=position_ids,
-                    past_key_value=past_key_values,
-                    output_attentions=output_attentions,
-                    use_cache=use_cache,
-                    cache_position=cache_position,
-                    position_embeddings=position_embeddings,
+                    causal_mask,
+                    position_ids,
+                    past_key_values,
+                    output_attentions,
+                    use_cache,
+                    cache_position,
+                    position_embeddings,
                 )
 
             hidden_states = layer_outputs[0]
@@ -240,6 +415,7 @@ class LolcatsLlamaForCausalLM(LlamaForCausalLM):
     """
     def __init__(self, config):
         # Adapt config to LlamaConfig
+        ensure_llama_compat_config(config)
         if getattr(config, 'attention_bias', None) is None:
             config.attention_bias = False
         if getattr(config, 'rope_scaling', None) is None:
@@ -332,7 +508,8 @@ class LooooolcatsLlamaForCausalLM(LolcatsLlamaForCausalLM):
             attention_type = getattr(self.model.layers[0].self_attn, 'attention_type', None)
             past_key_values = get_attention_cache(attention_type)
 
-        if input_ids.shape[-1] == 1:
+        input_sequence_length = _get_input_sequence_length(input_ids, inputs_embeds)
+        if input_sequence_length == 1:
             return super().forward(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -348,6 +525,8 @@ class LooooolcatsLlamaForCausalLM(LolcatsLlamaForCausalLM):
 
         assert self.training is False
 
+        if input_ids is None:
+            raise ValueError("Chunked generation requires input_ids; inputs_embeds-only generation is not supported here.")
         input_ids = torch.split(input_ids, self.state_chunk_len, dim=-1)
         if position_ids is not None:
             position_ids = torch.split(position_ids, self.state_chunk_len, dim=-1)

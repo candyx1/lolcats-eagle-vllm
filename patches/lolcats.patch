@@ -280,18 +280,94 @@ index 0ba90e5..68f6236 100644
      # Final eval
      if 'save10' not in args.distill_config and 'save10' not in args.finetune_config:
 diff --git a/src/model/linear_attention/linear_attention.py b/src/model/linear_attention/linear_attention.py
-index 727e15a..f32dddb 100644
+index 727e15a..57f421e 100644
 --- a/src/model/linear_attention/linear_attention.py
 +++ b/src/model/linear_attention/linear_attention.py
-@@ -1,6 +1,7 @@
+@@ -1,11 +1,14 @@
  """
  Linear attention classes
  """
+-from typing import List, Tuple, Optional
 +from .flashattn import chunked_exact_attention
- from typing import List, Tuple, Optional
++from typing import Any, List, Tuple, Optional
  import copy
++import inspect
  import torch
-@@ -58,7 +59,7 @@ def linear_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+ import torch.nn as nn
+ from omegaconf import OmegaConf, DictConfig
++from functools import lru_cache
+ 
+ from transformers.cache_utils import Cache  # starting at Transformers v4.36
+ 
+@@ -20,6 +23,67 @@ from src.model.rotary import get_rotary_embeddings, apply_rotary_pos_emb
+ from .utils import repeat_kv
+ 
+ 
++_MISSING = object()
++
++
++def _transformers_version_tuple():
++    try:
++        import transformers
++    except ImportError:
++        return (0,)
++    version = transformers.__version__.split("+", 1)[0]
++    parts = []
++    for part in version.split("."):
++        digits = "".join(ch for ch in part if ch.isdigit())
++        if not digits:
++            break
++        parts.append(int(digits))
++    return tuple(parts)
++
++
++@lru_cache(maxsize=1)
++def _decoder_layer_expects_two_attention_outputs():
++    # Transformers 4.57+ LlamaDecoderLayer unpacks self_attn as
++    # `hidden_states, _ = self.self_attn(...)`; older versions expect a
++    # third present/past cache item.
++    try:
++        from transformers.models.llama.modeling_llama import LlamaDecoderLayer
++        source = inspect.getsource(LlamaDecoderLayer.forward)
++        if "hidden_states, _ = self.self_attn" in source:
++            return True
++        if "self_attn_weights, present_key_value" in source:
++            return False
++    except (ImportError, OSError, TypeError):
++        pass
++    return _transformers_version_tuple() >= (4, 57)
++
++
++def _config_to_dict(config):
++    if config is None:
++        return {}
++    if isinstance(config, dict):
++        return config
++    if hasattr(config, 'to_dict'):
++        return config.to_dict()
++    return {k: v for k, v in vars(config).items() if not k.startswith('_')}
++
++
++def _config_get(config: dict, *keys: str, default=_MISSING):
++    for key in keys:
++        if key in config and config[key] is not None:
++            return config[key]
++    if default is not _MISSING:
++        return default
++    raise AttributeError(f"Missing attention config value for {keys}")
++
++
++def _attn_attr(base_attn: nn.Module, config: dict, attr: str, *config_keys: str, default=_MISSING):
++    value = getattr(base_attn, attr, _MISSING)
++    if value is not _MISSING and value is not None:
++        return value
++    return _config_get(config, *(config_keys or (attr,)), default=default)
++
++
+ # -------------------
+ # Attention functions
+ # -------------------
+@@ -58,7 +122,7 @@ def linear_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
          y = y / (torch.einsum("bhld,bhld->bhl", q, k) + eps)[..., None]
      return y, None, None
  
@@ -300,7 +376,7 @@ index 727e15a..f32dddb 100644
  def softmax_attention(q: torch.Tensor, k: torch.Tensor, v: Optional[torch.Tensor] = None, 
                        causal: bool = True, fp32_attention: bool = True,
                        ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
-@@ -79,7 +80,65 @@ def softmax_attention(q: torch.Tensor, k: torch.Tensor, v: Optional[torch.Tensor
+@@ -79,7 +143,65 @@ def softmax_attention(q: torch.Tensor, k: torch.Tensor, v: Optional[torch.Tensor
      if v is not None:
          y = torch.einsum('bhmn,bhnd->bhmd', a, v)
      return y, a, None
@@ -367,8 +443,238 @@ index 727e15a..f32dddb 100644
  
  def quadratic_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor = None,
                          causal: bool = True, fp32_attention: bool = False, eps: float = 1e-12,
+@@ -140,13 +262,11 @@ class LolcatsLinearAttention(nn.Module):
+                  rank: Optional[int] = 0,
+                  **kwargs: any) -> None:
+         super().__init__()
+-        self.base_config = getattr(base_attn, 'config', None)
+-        if self.base_config is not None:
+-            self.base_config = self.base_config.to_dict()
++        self.base_config = _config_to_dict(getattr(base_attn, 'config', None))
+         self.attention_type = attention_type
+         self.mask_value = mask_value
+         self.eps = eps
+-        self.layer_idx = (layer_idx if layer_idx is not None else base_attn.layer_idx)
++        self.layer_idx = (layer_idx if layer_idx is not None else getattr(base_attn, 'layer_idx', None))
+         self.max_layer_idx = max_layer_idx
+         self.tie_qk_kernels = tie_qk_kernels
+         self.train_attention = train_attention
+@@ -172,7 +292,7 @@ class LolcatsLinearAttention(nn.Module):
+         
+         self.rotary_emb = None
+         if self.base_config is not None and self.rotary_config is None:
+-            self.rotary_emb = base_attn.rotary_emb
++            self.rotary_emb = getattr(base_attn, 'rotary_emb', None)
+ 
+         self.init_weights_(base_attn, remove_base_attn)
+         self.init_feature_map_(feature_map, feature_map_kwargs,
+@@ -187,9 +307,11 @@ class LolcatsLinearAttention(nn.Module):
+         Initialize MLP-based feature map
+         """
+         self.fmap_gqa = False  # Turn True if specified below
++        feature_map_kwargs = feature_map_kwargs or {}
++        mlp_learned_kernel = None
+         if learned_kernel is not None:
+             # Ensure dict
+-            learned_kernel_kwargs = {k: v for k, v in learned_kernel_kwargs.items()}
++            learned_kernel_kwargs = {k: v for k, v in (learned_kernel_kwargs or {}).items()}
+             learned_kernel_kwargs['num_heads'] = self.num_heads
+             learned_kernel_kwargs['head_dim']  = self.head_dim
+             learned_kernel_kwargs['dtype']     = self.q_proj.weight.dtype
+@@ -211,31 +333,52 @@ class LolcatsLinearAttention(nn.Module):
+         from original softmax attention layer (base_attn)
+         """
+         # Make other attributes accessible
+-        self.attention_dropout = 0  # We don't use dropout
+-        self.hidden_size = base_attn.hidden_size
+-        self.num_heads = base_attn.num_heads
+-        self.head_dim = base_attn.head_dim
+-        self.num_key_value_heads = base_attn.num_key_value_heads
+-        self.num_key_value_groups = base_attn.num_key_value_groups
++        config = self.base_config
++        self.attention_dropout = _attn_attr(
++            base_attn, config, 'attention_dropout', default=0
++        )
++        self.hidden_size = _attn_attr(
++            base_attn, config, 'hidden_size',
++            default=getattr(base_attn.q_proj, 'out_features', None),
++        )
++        self.num_heads = _attn_attr(
++            base_attn, config, 'num_heads', 'num_attention_heads',
++        )
++        self.head_dim = _attn_attr(
++            base_attn, config, 'head_dim',
++            default=(self.hidden_size // self.num_heads),
++        )
++        self.num_key_value_heads = _attn_attr(
++            base_attn, config, 'num_key_value_heads',
++            default=self.num_heads,
++        )
++        self.num_key_value_groups = _attn_attr(
++            base_attn, config, 'num_key_value_groups',
++            default=(self.num_heads // self.num_key_value_heads),
++        )
+ 
+         self.q_shape = [self.num_heads, self.head_dim]
+         self.k_shape = [self.num_key_value_heads, self.head_dim]
+         self.v_shape = [self.num_key_value_heads, self.head_dim]
+         device = base_attn.q_proj.weight.device
+         # Rotary embeddings
++        base_rotary_emb = getattr(base_attn, 'rotary_emb', None)
+         if self.rotary_emb is None:
+-            self.max_position_embeddings = base_attn.max_position_embeddings
+-            scaling_factor = getattr(base_attn.rotary_emb, 'scaling_factor', 1.)
+-            if self.rotary_config is None:
++            if self.rotary_config is None and base_rotary_emb is not None:
++                self.max_position_embeddings = _attn_attr(
++                    base_attn, config, 'max_position_embeddings',
++                    default=_config_get(config, 'max_position_embeddings', default=None),
++                )
++                scaling_factor = getattr(base_rotary_emb, 'scaling_factor', 1.)
+                 self.rotary_emb = get_rotary_embeddings(
+                     rope_scaling_type=None,
+                     head_dim=self.head_dim,
+                     max_position_embeddings=self.max_position_embeddings,  # base_attn.rotary_emb.max_position_embeddings,
+-                    rope_theta=base_attn.rotary_emb.base,
++                    rope_theta=base_rotary_emb.base,
+                     rope_scaling_factor=scaling_factor,  # base_attn.rotary_emb.scaling_factor,
+                     device=device,
+                 )
+-            else:
++            elif self.rotary_config is not None:
+                 if 'device' not in self.rotary_config:
+                     self.rotary_config['device'] = device
+                 self.rotary_emb = get_rotary_embeddings(**self.rotary_config)
+@@ -255,11 +398,22 @@ class LolcatsLinearAttention(nn.Module):
+         else:
+             self.base_attn = base_attn  # For some training runs helpful to just call
+ 
++    def _format_attention_output(
++        self,
++        hidden_states: torch.Tensor,
++        attn_weights: Optional[torch.Tensor] = None,
++        past_key_value: Optional[Tuple[torch.Tensor]] = None,
++    ):
++        if _decoder_layer_expects_two_attention_outputs():
++            return hidden_states, attn_weights
++        return hidden_states, attn_weights, past_key_value
++
+     def process_qkv(self,
+                     hidden_states: torch.Tensor,
+                     attention_mask: Optional[torch.Tensor] = None,
+                     position_ids: Optional[torch.LongTensor] = None,
+-                    past_key_value: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None,):  # "legacy" cache approach
++                    past_key_value: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None,
++                    position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,):  # "legacy" cache approach
+         """
+         Compute queries, keys, and values
+         """
+@@ -284,12 +438,21 @@ class LolcatsLinearAttention(nn.Module):
+         # Apply rotary embeddings and repeat for GQA
+         if position_ids is not None and kv_seq_len <= position_ids[0, -1]:
+             kv_seq_len = position_ids[0, -1] + 1  # hack for adjusting position ids
+-        try: # As in Transformers v4.36
+-            cos, sin = self.rotary_emb(k, seq_len=kv_seq_len)
+-            q, k = apply_rotary_pos_emb(q, k, cos, sin, position_ids)
+-        except TypeError:  # As in Transformers v4.39+
+-            cos, sin = self.rotary_emb(v, position_ids)
+-            q, k = apply_rotary_pos_emb(q, k, cos, sin)
++        if position_embeddings is not None:
++            cos, sin = position_embeddings
++            q, k = apply_rotary_pos_emb(q, k, cos.to(q.device), sin.to(q.device))
++        elif self.rotary_emb is not None:
++            try: # As in Transformers v4.36
++                cos, sin = self.rotary_emb(k, seq_len=kv_seq_len)
++                q, k = apply_rotary_pos_emb(q, k, cos, sin, position_ids)
++            except TypeError:  # As in Transformers v4.39+
++                cos, sin = self.rotary_emb(v, position_ids)
++                q, k = apply_rotary_pos_emb(q, k, cos, sin)
++        else:
++            raise AttributeError(
++                "No rotary embeddings available. Pass position_embeddings from the "
++                "decoder layer or use a base attention module with rotary_emb."
++            )
+ 
+         k = repeat_kv(k, self.num_key_value_groups)
+         v = repeat_kv(v, self.num_key_value_groups)
+@@ -309,8 +472,13 @@ class LolcatsLinearAttention(nn.Module):
+         - Consistent with HuggingFace Transformers for easy use with their pretrained models
+         """
+         b, l, _ = hidden_states.size()
+-        q, k, v, kv_seq_len = self.process_qkv(hidden_states, attention_mask, 
+-                                               position_ids, past_key_value)
++        q, k, v, kv_seq_len = self.process_qkv(
++            hidden_states,
++            attention_mask,
++            position_ids,
++            past_key_value,
++            kwargs.get("position_embeddings"),
++        )
+         if self.base_inference:
+             with torch.no_grad():
+                 # 1. Compute "ground-truth" attention output and weights
+@@ -379,7 +547,7 @@ class LolcatsLinearAttention(nn.Module):
+             y_true = self.o_proj(y_true)
+             attn_weights = None
+ 
+-        return y_true, attn_weights, past_key_value
++        return self._format_attention_output(y_true, attn_weights, past_key_value)
+ 
+ 
+ class LinearAttentionState(Cache):
+@@ -394,6 +562,31 @@ class LinearAttentionState(Cache):
+         self._seen_tokens_by_layer: List[int] = []
+         self.kv_states: List[torch.Tensor] = []
+         self.k_states:  List[torch.Tensor] = []
++        # Transformers 4.5x Cache exposes a `layers` list and queries
++        # properties such as `is_compileable` during generation. LoLCATs
++        # uses custom recurrent states instead of HF cache layers, so keep
++        # this empty and explicitly opt out of compileable/static-cache paths.
++        self.layers: List[Any] = []
++
++    @property
++    def seen_tokens(self) -> int:
++        return self._seen_tokens
++
++    @property
++    def is_compileable(self) -> bool:
++        return False
++
++    @property
++    def is_sliding(self) -> bool:
++        return False
++
++    def __len__(self) -> int:
++        return max(
++            len(self.k_states),
++            len(self.kv_states),
++            len(self._seen_tokens_by_layer),
++            len(getattr(self, 'k_cache', [])),
++        )
+ 
+     def get_seq_length(self, layer_idx: Optional[int] = 0) -> int:
+         """
+@@ -451,9 +644,17 @@ class LinearAttentionState(Cache):
+         """Hack, but just return self"""
+         return self
+ 
++    @classmethod
++    def from_legacy_cache(cls, past_key_values=None):
++        if isinstance(past_key_values, cls):
++            return past_key_values
++        return cls()
++
+     def reorder_cache(self, beam_idx: torch.LongTensor):
+         """
+         Reorders the cache for beam search, given the selected beam indices.
+         -> Copied from transformers/src/transformers/cache_utils.py
+         """
+-        raise NotImplementedError('Reordering cache not implemented for LinearAttentionState')
++        if beam_idx is None or beam_idx.numel() <= 1:
++            return
++        raise NotImplementedError('Beam-search cache reordering is not implemented for LinearAttentionState')
 diff --git a/src/model/linear_attention/linear_window_attention_sw.py b/src/model/linear_attention/linear_window_attention_sw.py
-index 1a9a771..f6cdba0 100644
+index 1a9a771..90ad695 100644
 --- a/src/model/linear_attention/linear_window_attention_sw.py
 +++ b/src/model/linear_attention/linear_window_attention_sw.py
 @@ -84,6 +84,7 @@ def hybrid_attention_quadratic(q: torch.Tensor, k: torch.Tensor,
@@ -379,10 +685,22 @@ index 1a9a771..f6cdba0 100644
  class LolcatsSlidingWindowAttention(LolcatsLinearAttention):
      """
      Lolcats attention combining sliding window and linear attention
-@@ -214,6 +215,279 @@ class LolcatsSlidingWindowAttention(LolcatsLinearAttention):
+@@ -136,7 +137,8 @@ class LolcatsSlidingWindowAttention(LolcatsLinearAttention):
+         """
+         b, l, _ = hidden_states.size()
+         q, k, v, kv_seq_len = self.process_qkv(hidden_states, attention_mask, 
+-                                               position_ids, past_key_value)
++                                               position_ids, past_key_value,
++                                               kwargs.get("position_embeddings"))
+         f_q, f_k = self.feature_map_q(q), self.feature_map_k(k)  # Have to do after repeat for grouped-query attn if we use same fmap
+ 
+         if self.train_attention:
+@@ -213,7 +215,281 @@ class LolcatsSlidingWindowAttention(LolcatsLinearAttention):
+             # Concatenate heads and apply output projection
              y_true = y_true.transpose(1, 2).contiguous().view(b, l, self.hidden_size)
              y_true = self.o_proj(y_true)
-         return y_true, attn_weights, past_key_value
+-        return y_true, attn_weights, past_key_value
++        return self._format_attention_output(y_true, attn_weights, past_key_value)
 +'''
 +
 +
@@ -560,7 +878,8 @@ index 1a9a771..f6cdba0 100644
 +
 +        # -------- 2. QKV / feature map --------
 +        q, k, v, kv_seq_len = self.process_qkv(
-+            hidden_states, attention_mask, position_ids, past_key_value
++            hidden_states, attention_mask, position_ids, past_key_value,
++            kwargs.get("position_embeddings")
 +        )
 +        f_q, f_k = self.feature_map_q(q), self.feature_map_k(k)
 +
@@ -655,12 +974,12 @@ index 1a9a771..f6cdba0 100644
 +            y_true = y_true.transpose(1, 2).contiguous().view(b, l, self.hidden_size)
 +            y_true = self.o_proj(y_true)
 +
-+        return y_true, attn_weights, past_key_value
++        return self._format_attention_output(y_true, attn_weights, past_key_value)
  
  
  class LinearAttentionSlidingWindowCache(LinearAttentionState):
 diff --git a/src/model/linear_attention/linear_window_attention_tk_gen.py b/src/model/linear_attention/linear_window_attention_tk_gen.py
-index ffc2abf..e8fcabd 100644
+index ffc2abf..f179143 100644
 --- a/src/model/linear_attention/linear_window_attention_tk_gen.py
 +++ b/src/model/linear_attention/linear_window_attention_tk_gen.py
 @@ -23,7 +23,7 @@ class LolcatsWindowAttentionTKGen(LolcatsTKWindowLongAttention):
@@ -672,7 +991,17 @@ index ffc2abf..e8fcabd 100644
          self.kv_state = torch.zeros(b, h, d, d, dtype=torch.float32, device='cuda')
          self.k_state  = torch.zeros(b, h, d, dtype=torch.float32, device='cuda')
      
-@@ -76,7 +76,7 @@ class LolcatsWindowAttentionTKGen(LolcatsTKWindowLongAttention):
+@@ -48,7 +48,8 @@ class LolcatsWindowAttentionTKGen(LolcatsTKWindowLongAttention):
+         assert use_cache is True, "use_cache must be True for generation"
+         past_key_value.window_size = self.decode_window_size
+         q, k, v, kv_seq_len = self.process_qkv(hidden_states, attention_mask, 
+-                                               position_ids, past_key_value)
++                                               position_ids, past_key_value,
++                                               kwargs.get("position_embeddings"))
+         if q.shape[2] == 1 and kv_seq_len > 1:  # Generating after prefill
+             f_q = self.feature_map_q(q)
+             _kv = past_key_value.update_for_decoding(k, v, self.layer_idx,
+@@ -76,7 +77,7 @@ class LolcatsWindowAttentionTKGen(LolcatsTKWindowLongAttention):
              b, h, l, d = q.shape
              device = q.device
              # tk.hedgehog arguments
@@ -681,11 +1010,227 @@ index ffc2abf..e8fcabd 100644
              # kv_state = torch.zeros(b, h, d, d, dtype=torch.float32, device=device)
              # k_state  = torch.zeros(b, h, d, dtype=torch.float32, device=device)
              betas    = F.sigmoid(self.window_factors[0, :, 0, 0].to(dtype=torch.float32))
+@@ -101,7 +102,7 @@ class LolcatsWindowAttentionTKGen(LolcatsTKWindowLongAttention):
+         # Concatenate heads and apply output projection
+         y_true = self.y_true.transpose(1, 2).contiguous().view(b, l, self.hidden_size)
+         y_true = self.o_proj(y_true)
+-        return y_true, None, past_key_value
++        return self._format_attention_output(y_true, None, past_key_value)
+ 
+ 
+ class LinearAttentionTKWindowGenerationCache(LinearAttentionState):
+@@ -163,4 +164,4 @@ class LinearAttentionTKWindowGenerationCache(LinearAttentionState):
+             self._seen_tokens += k.shape[-2]
+         self._seen_tokens_by_layer[layer_idx] += k.shape[-2]
+         return (self.k_cache[layer_idx], self.v_cache[layer_idx],
+-                self.decode_kv_states[layer_idx], self.decode_k_states[layer_idx])
+\ No newline at end of file
++                self.decode_kv_states[layer_idx], self.decode_k_states[layer_idx])
 diff --git a/src/model/modeling_llama.py b/src/model/modeling_llama.py
-index 03c4789..56a1a24 100644
+index 03c4789..89a5830 100644
 --- a/src/model/modeling_llama.py
 +++ b/src/model/modeling_llama.py
-@@ -52,6 +52,10 @@ class LolcatsLlamaModel(LlamaModel):
+@@ -22,14 +22,21 @@ Thin wrappers and replacement classes for LlamaForCausalLM
+ """
+ from typing import Optional, Tuple, List, Union
+ 
++import inspect
+ import warnings
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+ 
+-from transformers.models.llama.modeling_llama import (
+-    LlamaModel, LlamaForCausalLM, LLAMA_INPUTS_DOCSTRING,
+-)
++try:
++    from transformers.models.llama.modeling_llama import (
++        LlamaModel, LlamaForCausalLM, LLAMA_INPUTS_DOCSTRING,
++    )
++except ImportError:
++    from transformers.models.llama.modeling_llama import (
++        LlamaModel, LlamaForCausalLM,
++    )
++    LLAMA_INPUTS_DOCSTRING = ""
+ from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
+ from transformers.cache_utils import Cache, DynamicCache
+ from transformers.utils import (
+@@ -40,6 +47,169 @@ from .convert_model import get_attention_cache
+ 
+ logger = logging.get_logger(__name__)
+ 
++
++def ensure_llama_compat_config(config):
++    if getattr(config, 'head_dim', None) is None:
++        config.head_dim = config.hidden_size // config.num_attention_heads
++    return config
++
++
++def _get_past_seen_tokens(past_key_values):
++    if past_key_values is None:
++        return 0
++    try:
++        return past_key_values.get_seq_length()
++    except TypeError:
++        return past_key_values.get_seq_length(0)
++    except AttributeError:
++        try:
++            return past_key_values[0][0].shape[-2]
++        except (IndexError, TypeError, AttributeError):
++            return 0
++
++
++def _get_input_sequence_length(input_ids, inputs_embeds):
++    if input_ids is not None:
++        return input_ids.shape[-1]
++    if inputs_embeds is not None:
++        return inputs_embeds.shape[-2]
++    return 0
++
++
++def _build_4d_causal_mask(attention_mask, inputs_embeds, cache_position, past_key_values):
++    """
++    Fallback for newer Transformers versions where model-specific
++    _update_causal_mask helpers are not available on the model class.
++    """
++    batch_size, sequence_length = inputs_embeds.shape[:2]
++    dtype, device = inputs_embeds.dtype, inputs_embeds.device
++    past_seen_tokens = _get_past_seen_tokens(past_key_values)
++
++    if attention_mask is not None and attention_mask.dim() == 4:
++        return attention_mask
++
++    target_length = past_seen_tokens + sequence_length
++    if attention_mask is not None:
++        target_length = max(target_length, attention_mask.shape[-1])
++    if cache_position is not None and cache_position.numel() > 0:
++        target_length = max(target_length, int(cache_position[-1].item()) + 1)
++
++    min_dtype = torch.finfo(dtype).min
++    mask = torch.full(
++        (sequence_length, target_length),
++        fill_value=min_dtype,
++        dtype=dtype,
++        device=device,
++    )
++    mask_cond = torch.arange(target_length, device=device)
++    if cache_position is None:
++        cache_position = torch.arange(
++            past_seen_tokens,
++            past_seen_tokens + sequence_length,
++            device=device,
++        )
++    mask *= mask_cond.unsqueeze(0) > cache_position.reshape(-1, 1)
++    mask = mask[None, None, :, :].expand(batch_size, 1, -1, -1)
++
++    if attention_mask is not None and attention_mask.dim() == 2:
++        mask = mask.clone()
++        mask_length = attention_mask.shape[-1]
++        padding_mask = mask[:, :, :, :mask_length] + attention_mask[:, None, None, :].to(device)
++        padding_mask = padding_mask == 0
++        mask[:, :, :, :mask_length] = mask[:, :, :, :mask_length].masked_fill(padding_mask, min_dtype)
++
++    return mask
++
++
++def _update_causal_mask_compat(model, attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions):
++    update_causal_mask = getattr(model, "_update_causal_mask", None)
++    if update_causal_mask is not None:
++        try:
++            return update_causal_mask(
++                attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions
++            )
++        except TypeError:
++            pass
++    return _build_4d_causal_mask(attention_mask, inputs_embeds, cache_position, past_key_values)
++
++
++def _self_attn_forward_compat(
++    self_attn,
++    hidden_states,
++    attention_mask,
++    position_ids,
++    past_key_values,
++    output_attentions,
++    use_cache,
++    cache_position,
++    position_embeddings,
++):
++    kwargs = {
++        "attention_mask": attention_mask,
++        "position_ids": position_ids,
++        "output_attentions": output_attentions,
++        "use_cache": use_cache,
++        "cache_position": cache_position,
++        "position_embeddings": position_embeddings,
++    }
++    try:
++        params = inspect.signature(self_attn.forward).parameters
++    except (TypeError, ValueError):
++        params = {}
++    if "past_key_values" in params:
++        kwargs["past_key_values"] = past_key_values
++    else:
++        kwargs["past_key_value"] = past_key_values
++    kwargs = {k: v for k, v in kwargs.items() if v is not None or k in {"output_attentions", "use_cache"}}
++
++    outputs = self_attn(hidden_states, **kwargs)
++    if not isinstance(outputs, tuple):
++        return outputs, None, None
++    if len(outputs) == 2:
++        return outputs[0], outputs[1], None
++    return outputs[0], outputs[1], outputs[2]
++
++
++def _decoder_layer_forward_compat(
++    decoder_layer,
++    hidden_states,
++    attention_mask,
++    position_ids,
++    past_key_values,
++    output_attentions,
++    use_cache,
++    cache_position,
++    position_embeddings,
++):
++    residual = hidden_states
++    hidden_states = decoder_layer.input_layernorm(hidden_states)
++
++    hidden_states, self_attn_weights, present_key_value = _self_attn_forward_compat(
++        decoder_layer.self_attn,
++        hidden_states,
++        attention_mask,
++        position_ids,
++        past_key_values,
++        output_attentions,
++        use_cache,
++        cache_position,
++        position_embeddings,
++    )
++    hidden_states = residual + hidden_states
++
++    residual = hidden_states
++    hidden_states = decoder_layer.post_attention_layernorm(hidden_states)
++    hidden_states = decoder_layer.mlp(hidden_states)
++    hidden_states = residual + hidden_states
++
++    outputs = (hidden_states,)
++    if output_attentions:
++        outputs += (self_attn_weights,)
++    if use_cache:
++        outputs += (present_key_value if present_key_value is not None else past_key_values,)
++    return outputs
++
++
+ # Modified from transformers.models.llama.modeling_llama.LlamaModel (v4.43)
+ class LolcatsLlamaModel(LlamaModel):
+     """
+@@ -49,9 +219,15 @@ class LolcatsLlamaModel(LlamaModel):
+     -> Only difference is using KV state for past_key_values instead of cache
+     """
+     def __init__(self, *args: any, **kwargs: any):
++        if args:
++            ensure_llama_compat_config(args[0])
          super().__init__(*args, **kwargs)
          self.layerwise_cpu = False
  
@@ -696,8 +1241,26 @@ index 03c4789..56a1a24 100644
      @add_start_docstrings_to_model_forward(LLAMA_INPUTS_DOCSTRING)
      def forward(
          self,
-@@ -109,15 +113,20 @@ class LolcatsLlamaModel(LlamaModel):
-             attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions
+@@ -84,10 +260,9 @@ class LolcatsLlamaModel(LlamaModel):
+             )
+             use_cache = False
+ 
+-        batch_size, seq_length = input_ids.shape
+-
+         if inputs_embeds is None:
+             inputs_embeds = self.embed_tokens(input_ids)
++        batch_size, seq_length = inputs_embeds.shape[:2]
+ 
+         return_legacy_cache = False   
+         if use_cache:
+@@ -105,26 +280,83 @@ class LolcatsLlamaModel(LlamaModel):
+         if position_ids is None:
+             position_ids = cache_position.unsqueeze(0)
+ 
+-        causal_mask = self._update_causal_mask(
+-            attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions
++        causal_mask = _update_causal_mask_compat(
++            self, attention_mask, inputs_embeds, cache_position, past_key_values, output_attentions
          )
          hidden_states = inputs_embeds
 +        #print("checking------------------")
@@ -719,10 +1282,36 @@ index 03c4789..56a1a24 100644
          for decoder_layer in self.layers:
              if output_hidden_states:
                  all_hidden_states += (hidden_states,)
-@@ -148,6 +157,55 @@ class LolcatsLlamaModel(LlamaModel):
  
-             hidden_states = layer_outputs[0]
- 
+             if self.gradient_checkpointing and self.training:
+                 layer_outputs = self._gradient_checkpointing_func(
+-                    decoder_layer.__call__,
++                    _decoder_layer_forward_compat,
++                    decoder_layer,
++                    hidden_states,
++                    causal_mask,
++                    position_ids,
++                    past_key_values,
++                    output_attentions,
++                    use_cache,
++                    cache_position,
++                    position_embeddings,
++                )
++            else:
++                layer_outputs = _decoder_layer_forward_compat(
++                    decoder_layer,
++                    hidden_states,
++                    causal_mask,
++                    position_ids,
++                    past_key_values,
++                    output_attentions,
++                    use_cache,
++                    cache_position,
++                    position_embeddings,
++                )
++
++            hidden_states = layer_outputs[0]
++
 +            if use_cache:
 +                next_decoder_cache = layer_outputs[2 if output_attentions else 1]
 +
@@ -748,8 +1337,26 @@ index 03c4789..56a1a24 100644
 +
 +            if self.gradient_checkpointing and self.training:
 +                layer_outputs = self._gradient_checkpointing_func(
-+                    decoder_layer.__call__,
-+                    hidden_states,
++                    _decoder_layer_forward_compat,
++                    decoder_layer,
+                     hidden_states,
+                     causal_mask,
+                     position_ids,
+@@ -135,15 +367,16 @@ class LolcatsLlamaModel(LlamaModel):
+                     position_embeddings,
+                 )
+             else:
+-                layer_outputs = decoder_layer(
++                layer_outputs = _decoder_layer_forward_compat(
++                    decoder_layer,
+                     hidden_states,
+-                    attention_mask=causal_mask,
+-                    position_ids=position_ids,
+-                    past_key_value=past_key_values,
+-                    output_attentions=output_attentions,
+-                    use_cache=use_cache,
+-                    cache_position=cache_position,
+-                    position_embeddings=position_embeddings,
 +                    causal_mask,
 +                    position_ids,
 +                    past_key_values,
@@ -757,25 +1364,10 @@ index 03c4789..56a1a24 100644
 +                    use_cache,
 +                    cache_position,
 +                    position_embeddings,
-+                )
-+            else:
-+                layer_outputs = decoder_layer(
-+                    hidden_states,
-+                    attention_mask=causal_mask,
-+                    position_ids=position_ids,
-+                    past_key_value=past_key_values,
-+                    output_attentions=output_attentions,
-+                    use_cache=use_cache,
-+                    cache_position=cache_position,
-+                    position_embeddings=position_embeddings,
-+                )
-+
-+            hidden_states = layer_outputs[0]
-+
-             if use_cache:
-                 next_decoder_cache = layer_outputs[2 if output_attentions else 1]
+                 )
  
-@@ -172,6 +230,8 @@ class LolcatsLlamaModel(LlamaModel):
+             hidden_states = layer_outputs[0]
+@@ -172,6 +405,8 @@ class LolcatsLlamaModel(LlamaModel):
              hidden_states=all_hidden_states,
              attentions=all_self_attns,
          )
@@ -784,7 +1376,15 @@ index 03c4789..56a1a24 100644
  
  
  class LolcatsLlamaForCausalLM(LlamaForCausalLM):
-@@ -229,26 +289,39 @@ class LooooolcatsLlamaForCausalLM(LolcatsLlamaForCausalLM):
+@@ -180,6 +415,7 @@ class LolcatsLlamaForCausalLM(LlamaForCausalLM):
+     """
+     def __init__(self, config):
+         # Adapt config to LlamaConfig
++        ensure_llama_compat_config(config)
+         if getattr(config, 'attention_bias', None) is None:
+             config.attention_bias = False
+         if getattr(config, 'rope_scaling', None) is None:
+@@ -229,26 +465,39 @@ class LooooolcatsLlamaForCausalLM(LolcatsLlamaForCausalLM):
          return super().forward(*args, **kwargs)
  
      def forward(
@@ -841,7 +1441,7 @@ index 03c4789..56a1a24 100644
          if attention_mask is not None and use_cache:
              warnings.warn(
                  "Sorry padding currently not supported. Setting attention_mask to None (will still be causal)."
-@@ -256,48 +329,47 @@ class LooooolcatsLlamaForCausalLM(LolcatsLlamaForCausalLM):
+@@ -256,48 +505,50 @@ class LooooolcatsLlamaForCausalLM(LolcatsLlamaForCausalLM):
              attention_mask = None
  
          if past_key_values is None:
@@ -888,7 +1488,8 @@ index 03c4789..56a1a24 100644
 -            return CausalLMOutputWithPast(
 -                # loss=loss,
 -                logits=torch.cat(all_logits, dim=-2),  # b, l, d
-+        if input_ids.shape[-1] == 1:
++        input_sequence_length = _get_input_sequence_length(input_ids, inputs_embeds)
++        if input_sequence_length == 1:
 +            return super().forward(
 +                input_ids=input_ids,
 +                attention_mask=attention_mask,
@@ -904,6 +1505,8 @@ index 03c4789..56a1a24 100644
 +
 +        assert self.training is False
 +
++        if input_ids is None:
++            raise ValueError("Chunked generation requires input_ids; inputs_embeds-only generation is not supported here.")
 +        input_ids = torch.split(input_ids, self.state_chunk_len, dim=-1)
 +        if position_ids is not None:
 +            position_ids = torch.split(position_ids, self.state_chunk_len, dim=-1)
@@ -929,7 +1532,6 @@ index 03c4789..56a1a24 100644
 +            logits=torch.cat(all_logits, dim=-2),
 +            past_key_values=past_key_values,
 +        )
-\ No newline at end of file
 diff --git a/src/model/modeling_llama_sharded.py b/src/model/modeling_llama_sharded.py
 index 45fe04f..c7dcf82 100644
 --- a/src/model/modeling_llama_sharded.py
@@ -943,10 +1545,27 @@ index 45fe04f..c7dcf82 100644
  
          causal_mask = self._update_causal_mask(
 diff --git a/src/model/modeling_mistral.py b/src/model/modeling_mistral.py
-index 3b5fd02..42dde8a 100644
+index 3b5fd02..45e28c2 100644
 --- a/src/model/modeling_mistral.py
 +++ b/src/model/modeling_mistral.py
-@@ -77,85 +77,99 @@ class LooooolcatsMistralForCausalLM(LolcatsMistralForCausalLM):
+@@ -28,7 +28,7 @@ import torch.nn as nn
+ from transformers import MistralModel, MistralForCausalLM
+ from transformers.modeling_outputs import CausalLMOutputWithPast
+ 
+-from .modeling_llama import LolcatsLlamaModel
++from .modeling_llama import LolcatsLlamaModel, ensure_llama_compat_config, _get_input_sequence_length
+ from .convert_model import get_attention_cache
+ 
+ 
+@@ -47,6 +47,7 @@ class LolcatsMistralForCausalLM(MistralForCausalLM):
+     """
+     def __init__(self, config):
+         # Adapt config to LlamaConfig
++        ensure_llama_compat_config(config)
+         if getattr(config, 'attention_bias', None) is None:
+             config.attention_bias = False
+         if getattr(config, 'rope_scaling', None) is None:
+@@ -77,85 +78,102 @@ class LooooolcatsMistralForCausalLM(LolcatsMistralForCausalLM):
          return super().forward(*args, **kwargs)
  
      def forward(
@@ -1019,7 +1638,8 @@ index 3b5fd02..42dde8a 100644
 -                                   past_key_values, inputs_embeds, labels,
 -                                   use_cache, output_attentions, output_hidden_states,
 -                                   return_dict)
-+        if input_ids.shape[-1] == 1 and not self.training:
++        input_sequence_length = _get_input_sequence_length(input_ids, inputs_embeds)
++        if input_sequence_length == 1 and not self.training:
 +            return super().forward(
 +                input_ids=input_ids,
 +                attention_mask=attention_mask,
@@ -1047,6 +1667,8 @@ index 3b5fd02..42dde8a 100644
                  self.model.layers[idx].self_attn.state_grad_enabled = self.training
  
 -            # Split inputs into chunks, and do linear attention over each (passing the states)
++            if input_ids is None:
++                raise ValueError("Chunked generation requires input_ids; inputs_embeds-only generation is not supported here.")
              input_ids = torch.split(input_ids, self.state_chunk_len, dim=-1)
              if position_ids is not None:
                  position_ids = torch.split(position_ids, self.state_chunk_len, dim=-1)
@@ -1094,8 +1716,9 @@ index 3b5fd02..42dde8a 100644
 -                logits=torch.cat(all_logits, dim=-2),  # b, l, d
 +                logits=torch.cat(all_logits, dim=-2),
                  past_key_values=past_key_values,
-             )
+-            )
 \ No newline at end of file
++            )
 diff --git a/src/model/peft.py b/src/model/peft.py
 index 7022b46..8f0a059 100644
 --- a/src/model/peft.py
