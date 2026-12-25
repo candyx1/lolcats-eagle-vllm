@@ -1,298 +1,102 @@
-# LoLCATs × EAGLE Integration for vLLM
+# LoLCATs × EAGLE for vLLM
 
-Research code and integration notes for combining **LoLCATs linear attention** with **EAGLE speculative decoding** in vLLM.
+**LoLCATs × EAGLE combines hybrid linear attention with speculative decoding.** LoLCATs reduces the work of attending to a long context. EAGLE lets a target model verify several proposed tokens in one forward pass.
 
-> Status: experimental integration. The training/export/debug pipeline is implemented, but this repository does **not** claim a verified end-to-end speedup yet.
+Changing how the target attends to context also changes the hidden states its drafter sees. This project trains the drafter on representations from the adapted target and connects it to vLLM’s cache and verification logic. After attention distillation and LoRA fine-tuning, the Mistral-7B target scored **37.64 on 11 SCROLLS examples**.
 
-## Why Combine Them?
+[Core implementation](vllm_extension/vllm/model_executor/models/lolcats_eagle.py) · [Results](#results) · [Quick start](#quick-start) · [Trace a decoding step](#trace-a-decoding-step)
 
-LoLCATs and EAGLE accelerate different parts of autoregressive inference:
+## Which token should the drafter predict?
 
-- **LoLCATs** changes attention inside the target model, aiming to reduce the cost of each forward/verification pass.
-- **EAGLE** trains a lightweight drafter from target hidden states, proposes multiple future tokens, and lets the target model verify them in parallel. It aims to reduce the number of serial decoding steps.
+Suppose the target reads `The capital of France` and generates `is`. Its latest hidden state still describes the prefix ending in `France`. The drafter can combine that state with the new token `is` to propose `Paris`.
 
-They are therefore not direct replacements. The research question is whether their gains can compose:
+| Prefix represented by the target state | Token supplied to the drafter | Token to predict |
+| --- | --- | --- |
+| The capital of | France | is |
+| The capital of France | is | Paris |
+| The capital of France is | Paris | . |
 
-```text
-prompt
-  -> LoLCATs target/verifier hidden states
-  -> EAGLE drafter proposes K future tokens
-  -> LoLCATs target verifies the draft in one pass
-  -> accept the correct prefix
-  -> continue decoding
+This one-token offset matters during training. The [exporter](vllm_extension/examples/offline_inference/export_lolcats_eagle_dataset.py) pairs the hidden state at position $t$ with the token at $t+1$ and uses the token at $t+2$ as the label. That gives the drafter the same information it receives when it starts a proposal in vLLM.
+
+## How the models work together
+
+1. **Distill attention.** Train LoLCATs layers to match the original Mistral-7B attention outputs. The [hybrid configuration](source_snapshot/lolcats/configs/model/distill_mistral_7b_lk_smd_wtk64_fd64_w01.yaml) applies softmax attention over the latest 64 tokens and summarizes older context with a learned linear attention state.
+2. **Fine-tune the target.** Apply [LoRA](source_snapshot/lolcats/configs/experiment/finetune_lora_qkvo_alpaca_clean.yaml) to the query, key, value, and output projections. Run the adapted model over training text and save aligned hidden states, tokens, labels, and masks in PyTorch shards.
+3. **Train the drafter.** Fuse each target state with a token embedding and train the model to predict the following token. The trainer writes weights and a `lolcats_eagle` configuration that vLLM can load.
+4. **Verify a proposal.** The drafter proposes several tokens using the request’s cached context. The target scores the proposed positions in parallel. Under greedy decoding, vLLM keeps the matching prefix and takes the target’s token at the first disagreement.
+
+## Results
+
+### Generation quality on SCROLLS
+
+The evaluation compares the fine-tuned **Mistral-7B-v0.1** target’s generations with reference answers on 11 SCROLLS examples.
+
+| Model | SCROLLS score | ROUGE-1 | ROUGE-2 | ROUGE-L | ROUGE-Lsum |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mistral-7B + LoLCATs + LoRA | **37.64** | **49.26** | **28.24** | **38.34** | **47.41** |
+
+### What changed in the inference stack?
+
+- **Attention across generation steps.** The [Transformers integration](source_snapshot/lolcats/src/model/modeling_llama.py) handles rotary position embeddings, causal masks, and dynamic cache updates as generation moves from the prompt to one token at a time.
+- **Per-request caching.** The [vLLM drafter](vllm_extension/vllm/model_executor/models/lolcats_eagle.py) uses the engine’s block table to retrieve the keys and values for each request in a batch.
+- **Token-level diagnostics.** The runner checks tensor shapes and token IDs after drafting and again before target execution. These [checks](docs/DEBUGGING.md) pinpoint whether a bad token ID came from the drafter or entered the batch during assembly.
+
+## Quick start
+
+To train a drafter, use a CUDA environment with PyTorch, Transformers, and Safetensors. Set `MODEL` to a local Hugging Face target checkpoint and `DATA` to a JSONL file with one `{"text": "..."}` record per line. Run from the repository root.
+
+```bash
+MODEL=/path/to/target
+DATA=/path/to/train.jsonl
+bash vllm_extension/scripts/train_lolcats_eagle.sh \
+  --base-model "$MODEL" --input-jsonl "$DATA" \
+  --dataset-dir outputs/shards --output-dir outputs/draft \
+  --window-size 64 --gradient-checkpointing --grad-accum-steps 1
 ```
 
-Potential outcomes include:
+The first run exports the target states and writes `model.safetensors` and `config.json` to `outputs/draft`. Reuse the shards to compare training settings, or choose a new shard directory when changing the target or dataset.
 
-1. both methods compose and improve throughput;
-2. a faster target reduces the relative value of speculative decoding;
-3. LoLCATs changes hidden-state quality and lowers EAGLE acceptance;
-4. memory or integration overhead offsets theoretical gains.
+## Trace a decoding step
 
-The project is designed to measure these trade-offs rather than assume the answer.
+The integration ships as patches against pinned upstream revisions, with [source snapshots](source_snapshot/) for browsing the modified files.
 
-## Implemented Work
+<details>
+<summary>Prepare the LoLCATs and vLLM source trees</summary>
 
-### Dataset export
-
-`export_lolcats_eagle_dataset.py`:
-
-- reads text from JSONL or a Hugging Face dataset;
-- runs the target/verifier model;
-- exports `input_ids`, next-token labels, hidden states and attention masks;
-- writes sharded `.pt` files for drafter training;
-- supports multiple hidden-state layer selections and distributed data shards.
-
-### Drafter training
-
-`train_lolcats_eagle.py`:
-
-- trains an EAGLE-style drafter from exported target hidden states;
-- supports configurable LoLCATs attention settings;
-- supports last-N-layer training, embedding/LM-head training and gradient checkpointing;
-- saves a checkpoint that can be converted for vLLM inference.
-
-### vLLM integration
-
-The extension includes:
-
-- a custom `lolcats_eagle` model/config;
-- model registry and speculative configuration patches;
-- hidden-state extraction and draft proposal integration;
-- rejection-sampler and GPU-runner debugging hooks;
-- checkpoint conversion and token-level debug scripts.
-
-### Reliability/debugging
-
-The implementation adds checks for:
-
-- logit/label sequence-length mismatch;
-- invalid or placeholder token IDs;
-- token IDs outside the target vocabulary;
-- proposal and target input shape inconsistencies;
-- CUDA device-side assertions caused by invalid embedding indices.
-
-## Current Pilot Result
-
-The latest LoLCATs-side pilot run uses a Mistral-7B base model with LoLCATs linear/window attention, attention distillation, LoRA finetuning, and a runtime hybrid/window configuration.
-
-On a small SCROLLS/ROUGE sanity check, the run produced:
-
-| Metric | Value |
-|---|---:|
-| `scrolls_score` / ROUGE geometric mean | 37.6414 |
-| ROUGE-1 | 49.2643 |
-| ROUGE-2 | 28.2364 |
-| ROUGE-L | 38.3405 |
-| ROUGE-Lsum | 47.4058 |
-| Number of predicted examples | 11 |
-
-This result shows that the current LoLCATs target/verifier path can complete distillation, LoRA finetuning, generation, and task-level scoring without obvious quality collapse on the pilot sample.
-
-It should not be read as a final performance claim. The sample size is small, and the vLLM/EAGLE composition still requires larger evaluation, acceptance-rate analysis, and latency measurements before any end-to-end speedup claim.
-
-The vLLM/EAGLE side of the repository tracks the complementary integration work: hidden-state dataset export, EAGLE-style drafter training, custom model registration, speculative-token debugging, and invalid-token/CUDA assertion diagnostics.
-
-## Repository Design
-
-This repository intentionally does not copy the entire LoLCATs or vLLM codebases.
-
-```text
-.
-├── patches/
-│   ├── lolcats.patch        # modifications to tracked LoLCATs files
-│   └── vllm.patch           # modifications to tracked vLLM files
-├── lolcats_extension/
-│   ├── scripts/
-│   └── src/router/          # new LoLCATs-side router/controller modules
-├── vllm_extension/
-│   ├── examples/offline_inference/
-│   ├── scripts/
-│   ├── train.sh
-│   └── vllm/...             # newly added model/config files
-├── source_snapshot/
-│   ├── lolcats/              # selected modified LoLCATs files
-│   └── vllm/                 # selected modified vLLM files
-├── docs/
-│   ├── ARCHITECTURE.md
-│   ├── IMPLEMENTATION.md
-│   ├── DEBUGGING.md
-│   └── EXPERIMENT_PLAN.md
-├── tests/
-├── LICENSE-LoLCATs
-└── LICENSE-vLLM
-```
-
-Model checkpoints, Hugging Face caches, W&B runs, profiles and local datasets are excluded.
-
-The patch files remain the authoritative complete diffs against the pinned upstream commits. The source snapshots expose the most important modified files directly on GitHub so that the implementation can be reviewed without reconstructing a patch.
-
-## Technical Documentation
-
-- [Architecture](docs/ARCHITECTURE.md): target/drafter data flow and runtime trust boundary.
-- [Implementation Notes](docs/IMPLEMENTATION.md): LoLCATs-side and vLLM-side changes.
-- [Debugging Record](docs/DEBUGGING.md): shape mismatch, invalid token, CUDA assertion, and acceptance diagnostics.
-- [Experiment Plan](docs/EXPERIMENT_PLAN.md): controlled baselines, metrics, ablations, and claim criteria.
-
-## Upstream Versions
-
-The local implementation was developed against:
-
-- LoLCATs upstream: `HazyResearch/lolcats`
-  - commit `375df84f58417a57b78c875fa3f8fa76e84ab12e`
-- vLLM upstream: `vllm-project/vllm`
-  - commit `298e5108482e52fed40de315011c30e08342c979`
-
-Both upstream projects use Apache-2.0. Their license files are preserved in this repository.
-
-## Applying the Integration
-
-Clone the exact upstream revisions:
+From this repository’s root, check out the two revisions, apply the patches, and copy the new modules.
 
 ```bash
 git clone https://github.com/HazyResearch/lolcats.git
 git -C lolcats checkout 375df84f58417a57b78c875fa3f8fa76e84ab12e
+git -C lolcats apply "$PWD/patches/lolcats.patch"
+cp -R lolcats_extension/. lolcats/
 
 git clone https://github.com/vllm-project/vllm.git
 git -C vllm checkout 298e5108482e52fed40de315011c30e08342c979
+git -C vllm apply "$PWD/patches/vllm.patch"
+cp -R vllm_extension/. vllm/
 ```
 
-Apply tracked-file patches:
+</details>
+
+After installing the patched vLLM checkout in your CUDA environment, run a single prompt with two draft tokens per step. The trace shows the proposed and sampled tokens alongside the generated output.
 
 ```bash
-git -C lolcats apply /path/to/this-repo/patches/lolcats.patch
-git -C vllm apply /path/to/this-repo/patches/vllm.patch
+bash vllm/scripts/spec_token_debug.sh \
+  --model-dir "$MODEL" --eagle-dir "$PWD/outputs/draft" \
+  --num-spec-tokens 2 --output-len 32 --print-output \
+  -- --dataset-name random --num-prompts 1 --random-input-len 64
 ```
 
-Copy newly added files while preserving relative paths:
+## Core modules
 
-```bash
-cp -r lolcats_extension/* lolcats/
-cp -r vllm_extension/* vllm/
-```
+| Module | Role |
+| --- | --- |
+| [Distillation](source_snapshot/lolcats/src/trainer/distill_attention_xent_mse.py) and [hybrid attention](source_snapshot/lolcats/src/model/linear_attention/linear_window_attention_sw.py) | Train the local window and long-range attention state against the original model |
+| [Dataset export](vllm_extension/examples/offline_inference/export_lolcats_eagle_dataset.py) | Align target representations with draft inputs and prediction labels |
+| [Drafter training](vllm_extension/examples/offline_inference/train_lolcats_eagle.py) | Fit the fusion layer and selected decoder layers, then export the checkpoint |
+| [GPU runner](source_snapshot/vllm/vllm/v1/worker/gpu_model_runner.py) and [rejection sampler](source_snapshot/vllm/vllm/v1/sample/rejection_sampler.py) | Assemble proposals, verify token IDs, and trace accepted prefixes |
 
-Review the resulting diff before installing. vLLM evolves quickly, so newer revisions may require manual conflict resolution.
+[Architecture](docs/ARCHITECTURE.md) · [Implementation notes](docs/IMPLEMENTATION.md) · [Experiment design](docs/EXPERIMENT_PLAN.md)
 
-## Training Data Flow
-
-```text
-raw text
-  -> tokenizer
-  -> target/verifier forward pass
-  -> target hidden states + next-token IDs
-  -> sharded training dataset
-  -> EAGLE-style drafter training
-  -> converted vLLM checkpoint
-  -> speculative decoding evaluation
-```
-
-The raw JSONL format accepts either:
-
-```json
-{"text": "example text"}
-```
-
-or:
-
-```json
-{"prompt": "example prompt"}
-```
-
-## Example Training
-
-After installing the patched vLLM environment:
-
-```bash
-cd vllm
-
-bash scripts/train_lolcats_eagle.sh \
-  --base-model /path/to/base-model \
-  --input-jsonl /path/to/train.jsonl \
-  --dataset-dir /path/to/exported-shards \
-  --output-dir /path/to/eagle-checkpoint \
-  --export-max-length 2048 \
-  --window-size 64 \
-  --gradient-checkpointing \
-  --force-export
-```
-
-Using a Hugging Face dataset:
-
-```bash
-bash scripts/train_lolcats_eagle.sh \
-  --base-model Qwen/Qwen2.5-3B-Instruct \
-  --hf-name tatsu-lab/alpaca \
-  --dataset-dir /path/to/exported-shards \
-  --output-dir /path/to/eagle-checkpoint
-```
-
-Token-level speculative debugging:
-
-```bash
-bash scripts/spec_token_debug.sh \
-  --model-dir /path/to/target-model \
-  --eagle-dir /path/to/eagle-checkpoint \
-  --num-spec-tokens 2 \
-  --output-len 32
-```
-
-## Evaluation Plan
-
-A valid comparison should include:
-
-| Configuration | Purpose |
-|---|---|
-| Standard target decoding | baseline |
-| LoLCATs target only | attention-side gain |
-| Standard target + EAGLE | speculative gain |
-| LoLCATs target + EAGLE | compositional gain |
-
-The current reported SCROLLS/ROUGE numbers are a LoLCATs-target pilot sanity check, not the final four-way latency comparison above.
-
-Report at least:
-
-- output quality / exact output agreement;
-- acceptance length and acceptance rate;
-- tokens per second;
-- time to first token (TTFT);
-- inter-token latency (ITL);
-- peak GPU memory;
-- prompt length and output length;
-- warm/cold run distinction.
-
-## Current Limitations
-
-- No stable speedup claim has been established.
-- The code was developed on a remote GPU environment and requires CUDA.
-- There is not yet a dedicated automated test suite.
-- LoLCATs hidden states may not match the assumptions of a standard EAGLE drafter.
-- Results may depend strongly on model size, prompt length, draft length and kernel maturity.
-- Upstream API changes can break the patches.
-
-## Repository Checks
-
-The lightweight repository tests verify required files and ensure that model weights or other large training artifacts are not committed:
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-## What This Repository Demonstrates
-
-The main contribution at this stage is a complete experimental path:
-
-1. formulating LoLCATs and EAGLE as composable, not substitutable, mechanisms;
-2. exporting verifier-side supervision;
-3. training an EAGLE-style drafter;
-4. registering and loading the model in vLLM;
-5. tracing speculative tokens through proposal, verification and rejection;
-6. exposing correctness checks needed to diagnose low-level CUDA failures.
-
-## Attribution and License
-
-This repository contains patches and extension files for:
-
-- [HazyResearch/lolcats](https://github.com/HazyResearch/lolcats)
-- [vllm-project/vllm](https://github.com/vllm-project/vllm)
-
-The respective Apache-2.0 licenses are included as `LICENSE-LoLCATs` and `LICENSE-vLLM`. Upstream copyrights and SPDX headers must be retained.
+Built on [LoLCATs](https://github.com/HazyResearch/lolcats) and [vLLM](https://github.com/vllm-project/vllm) under their respective Apache 2.0 licenses ([LoLCATs](LICENSE-LoLCATs), [vLLM](LICENSE-vLLM)).
